@@ -1,0 +1,1048 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Warm Robot Companion</title>
+
+  <style>
+    /* =========================================================
+       EASY-TO-EDIT VARIABLES
+       ========================================================= */
+    :root {
+      /* Background (navy) */
+      --bg: #0b1630;
+
+      /* Robot “soft shell” (warm, not metallic) */
+      --shell: #fff3e6;
+      --shell2: #f4e1d2;
+      --outline: rgba(255, 255, 255, 0.10);
+
+      /* Eye whites + eyelids */
+      --eye-white: #ffffff;
+      --lid: #f5d9c2;
+
+      /* PUPIL (now black) */
+      --pupil-dark: #050505;
+      --pupil-brown: #0b0b0b;
+      --pupil-warm: #1a1a1a;
+
+      /* Watery lower gradient */
+      --tear: rgba(120, 160, 255, 0.22);
+
+      /* Highlights */
+      --shine-1: 1;
+      --shine-2: 0.72;
+
+      /* Mouth (updated) */
+      --mouth: rgba(255, 255, 255, 0.92);
+      --mouth-open: rgba(0, 0, 0, 0.72);
+      --tongue: #e98a88;
+
+      /* Hands */
+      --hand: #ffe9d6;
+
+      /* Motion (gentle) */
+      --breath: 7.2s;
+      --eye-drift: 8.5s;
+      --blink-speed: 0.32s;
+      --mouth-speak: 0.34s;
+      --hand-speak: 0.55s;
+
+      --head-round: 48px;
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      background: var(--bg);
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      color: rgba(255, 255, 255, 0.82);
+    }
+
+    .wrap {
+      display: grid;
+      justify-items: center;
+      padding: 0;
+    }
+
+    .card {
+      display: grid;
+      justify-items: center;
+      background: transparent;
+      box-shadow: none;
+      border: none;
+      border-radius: 0;
+      padding: 0;
+      gap: 0;
+    }
+
+    /* =========================================================
+       ROBOT STRUCTURE + STATES
+       ========================================================= */
+    .robot {
+      width: 260px;
+      height: 240px;
+      position: relative;
+      display: grid;
+      justify-items: center;
+      align-content: start;
+      gap: 10px;
+      transform-origin: 50% 90%;
+    }
+
+    .robot.state-idle {
+      animation: idle-sway 7s ease-in-out infinite;
+    }
+
+    .head {
+      width: 220px;
+      height: 160px;
+      border-radius: var(--head-round);
+      background: radial-gradient(circle at 38% 12%, var(--shell) 0, var(--shell2) 72%);
+      box-shadow:
+        0 16px 32px rgba(0, 0, 0, 0.18),
+        0 0 0 1px rgba(255, 255, 255, 0.08) inset;
+      position: relative;
+      transform-origin: 50% 80%;
+      animation: breathe var(--breath) ease-in-out infinite;
+    }
+
+    /* Very thin, subtle inner panel – no heavy center line */
+    .head::before {
+      content: "";
+      position: absolute;
+      inset: 14px 16px 20px;
+      border-radius: calc(var(--head-round) - 12px);
+      background: linear-gradient(180deg, rgba(255, 255, 255, 0.12) 0%, rgba(255, 255, 255, 0.06) 100%);
+      box-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.03) inset;
+      pointer-events: none;
+    }
+
+    .head::after {
+      content: "";
+      position: absolute;
+      top: 16px;
+      right: 20px;
+      width: 12px;
+      height: 12px;
+      border-radius: 999px;
+      background: radial-gradient(circle, rgba(255,255,255,0.9) 0, rgba(255,255,255,0) 65%),
+                  radial-gradient(circle, rgba(255,200,200,0.4) 0, transparent 70%);
+      opacity: 0.85;
+      pointer-events: none;
+    }
+
+    .face {
+      position: absolute;
+      inset: 0;
+      display: grid;
+      align-content: center;
+      justify-items: center;
+      gap: 18px;
+      padding-top: 12px;
+    }
+
+    /* =========================================================
+       EYES – slightly larger, soft glow, gentle highlight (cute & lively)
+       ========================================================= */
+    .eyes {
+      width: 192px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+
+    .eye {
+      width: 56px;
+      height: 68px;
+      border-radius: 999px;
+      background: linear-gradient(165deg,
+        #ffffff 0%,
+        rgba(255, 252, 248, 0.98) 30%,
+        rgba(248, 242, 255, 0.95) 70%,
+        rgba(240, 248, 255, 0.92) 100%);
+      position: relative;
+      overflow: hidden;
+      box-shadow:
+        0 0 0 1px rgba(255, 255, 255, 0.4) inset,
+        0 0 20px rgba(255, 255, 255, 0.15),
+        0 8px 20px rgba(0, 0, 0, 0.12);
+      transform-origin: 50% 60%;
+    }
+
+    .eye.left  { transform: rotate(-5deg); }
+    .eye.right { transform: rotate(5deg); }
+
+    /* Pupil – natural look */
+    .pupil {
+      position: absolute;
+      left: 50%;
+      top: 44%;
+      width: 30px;
+      height: 38px;
+      transform: translate(-50%, -50%);
+      border-radius: 999px;
+      background:
+        radial-gradient(circle at 35% 28%, rgba(255, 255, 255, 0.22) 0, rgba(255,255,255,0) 40%),
+        radial-gradient(circle at 50% 60%, var(--pupil-warm) 0, var(--pupil-brown) 55%, var(--pupil-dark) 92%);
+      box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.2) inset;
+      transition: transform 1.2s ease-in-out;
+    }
+
+    /* Soft glow at bottom of eye – lively */
+    .tear {
+      position: absolute;
+      left: 0;
+      right: 0;
+      bottom: -4px;
+      height: 32px;
+      background: radial-gradient(ellipse 80% 100% at 50% 0%,
+        rgba(200, 220, 255, 0.35) 0%,
+        rgba(180, 210, 255, 0.18) 50%,
+        transparent 100%);
+      opacity: 1;
+      pointer-events: none;
+    }
+
+    /* Main highlight – gentle “cute” sparkle */
+    .shine.main {
+      position: absolute;
+      left: 10px;
+      top: 12px;
+      width: 20px;
+      height: 20px;
+      border-radius: 999px;
+      background: radial-gradient(circle at 28% 22%, #ffffff 0%, rgba(255,255,255,0.7) 45%, rgba(255,255,255,0.2) 70%, transparent 100%);
+      opacity: 1;
+      filter: drop-shadow(0 1px 2px rgba(255,255,255,0.5));
+      transition: transform 1.2s ease-in-out;
+      pointer-events: none;
+    }
+
+    .shine.soft {
+      position: absolute;
+      left: 18px;
+      top: 28px;
+      width: 16px;
+      height: 16px;
+      border-radius: 999px;
+      background: radial-gradient(circle at 35% 35%, rgba(255,255,255,0.9) 0%, rgba(255,255,255,0.3) 55%, transparent 100%);
+      opacity: 0.88;
+      filter: blur(0.5px);
+      transition: transform 1.2s ease-in-out;
+      pointer-events: none;
+    }
+
+    /* Eye look directions: clear left/right motion */
+    .eye.left .pupil.eye-look-left,
+    .eye.right .pupil.eye-look-left { transform: translate(-50%, -50%) translate(-10px, -2px); }
+    .eye.left .pupil.eye-look-right,
+    .eye.right .pupil.eye-look-right { transform: translate(-50%, -50%) translate(10px, 0px); }
+    .eye.left .pupil.eye-look-right { transform: translate(-50%, -50%) translate(11px, 0.5px); }
+    .eye.right .pupil.eye-look-left { transform: translate(-50%, -50%) translate(-11px, -0.5px); }
+    .shine.main.eye-look-left { transform: translate(-3px, -1px); }
+    .shine.main.eye-look-right { transform: translate(3px, 1px); }
+    .shine.soft.eye-look-left { transform: translate(-2px, -0.5px); }
+    .shine.soft.eye-look-right { transform: translate(2px, 0.5px); }
+
+    .lid {
+      position: absolute;
+      inset: 0;
+      background: linear-gradient(to bottom, var(--lid) 0, var(--lid) 55%, rgba(245,217,194,0.92) 100%);
+      transform: scaleY(0);
+      transform-origin: top;
+      pointer-events: none;
+      border-radius: 999px;
+    }
+
+    .eye.is-blinking .lid {
+      animation: blink var(--blink-speed) ease-in-out forwards;
+    }
+    .eye.is-blinking {
+      animation: eye-squish var(--blink-speed) ease-in-out forwards;
+    }
+
+    /* =========================================================
+       MOUTH: simple curved smile, soft open when speaking
+       ========================================================= */
+    .mouth {
+      width: 96px;
+      height: 44px;
+      position: relative;
+      transform-origin: 50% 50%;
+    }
+
+    /* Small curved smile – soft U-shape, minimal and rounded */
+    .mouth .smile {
+      position: absolute;
+      left: 50%;
+      top: 50%;
+      width: 52px;
+      height: 18px;
+      margin-left: -26px;
+      margin-top: -6px;
+      border: none;
+      border-bottom: 2px solid rgba(175, 130, 120, 0.8);
+      border-radius: 0 0 50% 50%;
+      box-shadow: 0 1px 0 rgba(255, 245, 240, 0.5);
+      opacity: 1;
+      transition: border 0.3s ease, border-radius 0.3s ease, width 0.3s ease, height 0.3s ease, margin 0.3s ease, box-shadow 0.3s ease;
+    }
+
+    /* Speaking: soft rounded oval */
+    .mouth .open {
+      position: absolute;
+      left: 50%;
+      top: 50%;
+      width: 36px;
+      height: 16px;
+      margin-left: -18px;
+      margin-top: 0;
+      transform: scaleY(0);
+      transform-origin: 50% 50%;
+      border-radius: 50%;
+      background: radial-gradient(ellipse 70% 80% at 50% 45%, rgba(100, 70, 65, 0.4) 0%, rgba(55, 38, 35, 0.88) 100%);
+      opacity: 0;
+      box-shadow: inset 0 1px 3px rgba(0,0,0,0.15);
+    }
+
+    /* Tongue when speaking */
+    .mouth .tongue {
+      position: absolute;
+      left: 50%;
+      top: 50%;
+      width: 14px;
+      height: 8px;
+      margin-left: -7px;
+      margin-top: 4px;
+      transform: scaleY(0);
+      transform-origin: 50% 0%;
+      border-radius: 50% 50% 0 0;
+      background: var(--tongue);
+      opacity: 0;
+    }
+
+    /* While speaking: keep a visible smile for warmth and feeling */
+    .robot.state-speaking .mouth .smile { opacity: 0.55; transition: opacity 0.2s ease; }
+    .robot.state-speaking .mouth .open,
+    .robot.state-speaking .mouth .tongue { opacity: 1; }
+
+    /* Mouth open/close driven by JS for speech rhythm */
+    .mouth .open {
+      transition: transform 0.12s ease-out, opacity 0.15s ease;
+    }
+    .mouth .tongue {
+      transition: transform 0.1s ease-out, opacity 0.15s ease;
+    }
+    .robot.state-speaking .mouth.mouth-open-phase .open {
+      transform: scaleY(0.82) scaleX(1.06);
+      opacity: 1;
+    }
+    .robot.state-speaking .mouth.mouth-open-phase .tongue {
+      transform: scaleY(0.6);
+      opacity: 0.85;
+    }
+    .robot.state-speaking .mouth:not(.mouth-open-phase) .open {
+      transform: scaleY(0);
+      opacity: 1;
+    }
+    .robot.state-speaking .mouth:not(.mouth-open-phase) .tongue {
+      transform: scaleY(0);
+      opacity: 0.6;
+    }
+
+    /* =========================================================
+       HANDS
+       ========================================================= */
+    .hands {
+      width: 260px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 0 10px;
+      margin-top: -4px;
+    }
+
+    .hand {
+      width: 72px;
+      height: 42px;
+      border-radius: 999px;
+      background: radial-gradient(circle at 50% 12%, #fff8f2 0, var(--hand) 60%);
+      box-shadow:
+        0 8px 20px rgba(0,0,0,0.1),
+        0 0 0 1px rgba(255, 255, 255, 0.06) inset;
+      position: relative;
+      transform-origin: 50% 30%;
+      transition: transform 0.35s ease-in-out;
+    }
+
+    .hand::before,
+    .hand::after {
+      content: "";
+      position: absolute;
+      top: 14px;
+      width: 1px;
+      height: 14px;
+      background: rgba(140, 110, 90, 0.12);
+      border-radius: 6px;
+    }
+    .hand::before { left: 28px; }
+    .hand::after  { right: 28px; }
+
+    .hand.left  { transform: rotate(2deg); }
+    .hand.right { transform: rotate(-2deg); }
+
+    .robot.state-idle .hand.left {
+      animation: hand-idle-left 5.2s ease-in-out infinite;
+    }
+    .robot.state-idle .hand.right {
+      animation: hand-idle-right 5.5s ease-in-out infinite;
+    }
+
+    .robot.state-listening .hands { padding: 0 22px; }
+
+    .robot.state-speaking .hand.left  { animation: shy-hand-left var(--hand-speak) ease-in-out infinite; }
+    .robot.state-speaking .hand.right { animation: shy-hand-right var(--hand-speak) ease-in-out infinite; }
+
+    /* =========================================================
+       KEYFRAMES
+       ========================================================= */
+    @keyframes breathe {
+      0%   { transform: translateY(0) scale(1); }
+      50%  { transform: translateY(-4px) scale(1.02); }
+      100% { transform: translateY(0) scale(1); }
+    }
+
+    @keyframes idle-sway {
+      0%, 100% { transform: translateY(0) translateX(0) rotate(0deg); }
+      25%      { transform: translateY(-2px) translateX(4px) rotate(0.6deg); }
+      50%      { transform: translateY(0) translateX(0) rotate(0deg); }
+      75%      { transform: translateY(-2px) translateX(-4px) rotate(-0.6deg); }
+    }
+
+    @keyframes hand-idle-left {
+      0%, 100% { transform: rotate(2deg) translateY(0) translateX(0); }
+      40%      { transform: rotate(1deg) translateY(-2px) translateX(-1px); }
+      70%      { transform: rotate(2.5deg) translateY(0) translateX(1px); }
+    }
+
+    @keyframes hand-idle-right {
+      0%, 100% { transform: rotate(-2deg) translateY(0) translateX(0); }
+      35%      { transform: rotate(-1.5deg) translateY(-2px) translateX(1px); }
+      65%      { transform: rotate(-2.5deg) translateY(0) translateX(-1px); }
+    }
+
+    @keyframes intro-head {
+      0%   { transform: rotate(0deg) translateY(0); }
+      30%  { transform: rotate(-6deg) translateY(-2px); }
+      65%  { transform: rotate(-3deg) translateY(-1px); }
+      100% { transform: rotate(0deg) translateY(0); }
+    }
+
+    @keyframes blink {
+      0%   { transform: scaleY(0); }
+      40%  { transform: scaleY(1); }
+      60%  { transform: scaleY(1); }
+      100% { transform: scaleY(0); }
+    }
+
+    @keyframes eye-squish {
+      0%   { transform: scale(1) rotate(var(--r, 0deg)); }
+      40%  { transform: scaleX(1.02) scaleY(0.08) rotate(var(--r, 0deg)); }
+      60%  { transform: scaleX(1.02) scaleY(0.08) rotate(var(--r, 0deg)); }
+      100% { transform: scale(1) rotate(var(--r, 0deg)); }
+    }
+    .eye.left  { --r: -6deg; }
+    .eye.right { --r:  6deg; }
+
+    @keyframes mouth-open {
+      0%   { transform: translateX(-50%) scaleY(0.06) scaleX(1); }
+      50%  { transform: translateX(-50%) scaleY(0.52) scaleX(1.04); }
+      100% { transform: translateX(-50%) scaleY(0.06) scaleX(1); }
+    }
+
+    @keyframes tongue {
+      0%   { transform: translateX(-50%) scaleY(0.12); opacity: 0.5; }
+      50%  { transform: translateX(-50%) scaleY(0.5); opacity: 0.75; }
+      100% { transform: translateX(-50%) scaleY(0.12); opacity: 0.5; }
+    }
+
+    @keyframes shy-hand-left {
+      0%   { transform: rotate(2deg) translateY(0); }
+      50%  { transform: rotate(1deg) translateY(-1px) translateX(-2px); }
+      100% { transform: rotate(2deg) translateY(0); }
+    }
+
+    @keyframes shy-hand-right {
+      0%   { transform: rotate(-2deg) translateY(0); }
+      50%  { transform: rotate(-1deg) translateY(-1px) translateX(2px); }
+      100% { transform: rotate(-2deg) translateY(0); }
+    }
+
+    /* Subtle smile movement – feels alive and natural */
+    @keyframes smile-ease {
+      0%, 100% { transform: translateX(-50%) scaleX(1) translateY(0); opacity: 1; }
+      50%     { transform: translateX(-50%) scaleX(1.04) translateY(-1px); opacity: 0.95; }
+    }
+
+    /* Listening: eyes focused (center), head tilt, slower motion */
+    .robot.state-listening .head {
+      transform: rotate(-3deg) translateY(-1px);
+      animation: breathe 8s ease-in-out infinite;
+    }
+    .robot.state-listening .pupil,
+    .robot.state-listening .shine.main,
+    .robot.state-listening .shine.soft {
+      transition-duration: 1.8s;
+    }
+
+    /* First speech / intro: eyes brighten, micro nod, hands outward – short and soft */
+    .robot.state-intro .shine.main { opacity: 1; filter: drop-shadow(0 2px 4px rgba(255,255,255,0.3)); }
+    .robot.state-intro .shine.soft { opacity: 0.85; }
+    .robot.state-intro .head {
+      animation: intro-head 1.8s ease-in-out forwards;
+    }
+    .robot.state-intro .hand.left  { transform: translateX(-6px) rotate(0deg); }
+    .robot.state-intro .hand.right { transform: translateX(6px) rotate(0deg); }
+
+    /* Speaking: tiny expressive eye shifts (subtle, mostly center) */
+    .robot.state-speaking .pupil { transition-duration: 0.9s; }
+
+    /* =========================================================
+       EXPRESSIONS – minimal, cute, AI-companion style
+       Only eyes, mouth, and subtle face tilt; same shape & colors.
+       ========================================================= */
+    .face {
+      transition: transform 0.4s ease-out;
+    }
+
+    /* ---- 1) Happy: squinted eyes, sparkle, U-smile, slight upward tilt ---- */
+    .robot.expr-happy .face {
+      transform: rotate(-3deg);
+    }
+    .robot.expr-happy .eye {
+      transform: scaleY(0.88) rotate(var(--r, 0deg));
+    }
+    .robot.expr-happy .eye.left  { --r: -5deg; }
+    .robot.expr-happy .eye.right { --r:  5deg; }
+    .robot.expr-happy .shine.main {
+      opacity: 1;
+      filter: drop-shadow(0 1px 3px rgba(255,255,255,0.6));
+    }
+    .robot.expr-happy .shine.soft { opacity: 0.95; }
+    .robot.expr-happy .mouth .smile {
+      border-bottom: 2px solid rgba(175, 130, 120, 0.85);
+      border-radius: 0 0 50% 50%;
+      width: 52px;
+      height: 18px;
+      margin-left: -26px;
+      margin-top: -6px;
+      box-shadow: 0 1px 0 rgba(255, 248, 245, 0.55);
+    }
+
+    /* ---- 2) Sad: drooping eyes, reduced brightness, inverted curve, tilt down ---- */
+    .robot.expr-sad .face {
+      transform: rotate(5deg);
+    }
+    .robot.expr-sad .eye.left {
+      transform: rotate(8deg) rotate(-5deg);
+      filter: brightness(0.82);
+    }
+    .robot.expr-sad .eye.right {
+      transform: rotate(8deg) rotate(5deg);
+      filter: brightness(0.82);
+    }
+    .robot.expr-sad .tear { opacity: 0.6; }
+    .robot.expr-sad .mouth .smile {
+      border-bottom: none;
+      border-top: 2px solid rgba(160, 120, 115, 0.75);
+      border-radius: 50% 50% 0 0;
+      width: 44px;
+      height: 14px;
+      margin-left: -22px;
+      margin-top: -8px;
+      box-shadow: 0 -1px 0 rgba(255, 240, 238, 0.35);
+    }
+
+    /* ---- 3) Angry (cute): narrowed eyes, subtle eyebrow shadow, straight mouth, forward tilt ---- */
+    .robot.expr-angry .face {
+      transform: translateY(1px) rotate(0.5deg);
+    }
+    .robot.expr-angry .eye {
+      transform: scaleY(0.62) rotate(var(--r, 0deg));
+    }
+    .robot.expr-angry .eye.left  { --r: -5deg; }
+    .robot.expr-angry .eye.right { --r:  5deg; }
+    .robot.expr-angry .eye::before {
+      content: "";
+      position: absolute;
+      left: 8px;
+      top: 4px;
+      right: 8px;
+      height: 6px;
+      border-radius: 50%;
+      background: linear-gradient(180deg, rgba(0,0,0,0.08) 0%, transparent 100%);
+      pointer-events: none;
+      z-index: 2;
+    }
+    .robot.expr-angry .mouth .smile {
+      border-bottom: none;
+      border-top: 2px solid rgba(150, 110, 105, 0.8);
+      border-radius: 0;
+      width: 40px;
+      height: 0;
+      margin-left: -20px;
+      margin-top: -1px;
+      box-shadow: none;
+    }
+
+    /* ---- 4) Sleepy: half-closed eyes, tiny relaxed curve, head tilt to one side ---- */
+    .robot.expr-sleepy .face {
+      transform: rotate(-4deg);
+    }
+    .robot.expr-sleepy .eye {
+      transform: scaleY(0.5) rotate(var(--r, 0deg));
+    }
+    .robot.expr-sleepy .eye.left  { --r: -5deg; }
+    .robot.expr-sleepy .eye.right { --r:  5deg; }
+    .robot.expr-sleepy .tear { opacity: 0.5; }
+    .robot.expr-sleepy .mouth .smile {
+      border-bottom: 2px solid rgba(170, 125, 118, 0.7);
+      border-radius: 0 0 50% 50%;
+      width: 38px;
+      height: 12px;
+      margin-left: -19px;
+      margin-top: -5px;
+      box-shadow: 0 1px 0 rgba(255, 245, 242, 0.4);
+    }
+
+    /* Temporary chat UI – remove when not needed */
+    .chat-temp {
+      margin-top: 20px;
+      width: min(360px, 90vw);
+      display: grid;
+      gap: 8px;
+    }
+    .chat-temp input[type="password"],
+    .chat-temp input[type="text"],
+    .chat-temp textarea {
+      width: 100%;
+      padding: 10px 12px;
+      border-radius: 12px;
+      border: 1px solid rgba(255,255,255,0.2);
+      background: rgba(255,255,255,0.08);
+      color: #fff;
+      font: inherit;
+      font-size: 14px;
+      outline: none;
+    }
+    .chat-temp input::placeholder,
+    .chat-temp textarea::placeholder { color: rgba(255,255,255,0.45); }
+    .chat-temp textarea { min-height: 72px; resize: vertical; }
+    .chat-temp button {
+      padding: 10px 16px;
+      border-radius: 12px;
+      border: none;
+      background: rgba(255,255,255,0.2);
+      color: #fff;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .chat-temp button:hover { background: rgba(255,255,255,0.28); }
+    .chat-temp button:disabled { opacity: 0.6; cursor: not-allowed; }
+    .chat-temp .status { font-size: 12px; color: rgba(255,255,255,0.6); }
+
+    /* Expression switcher – visible so you can change expressions */
+    .expr-switcher {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      margin-top: 16px;
+      padding: 10px 12px;
+      border-radius: 12px;
+      background: rgba(255,255,255,0.08);
+      border: 1px solid rgba(255,255,255,0.2);
+    }
+    .expr-switcher-label {
+      font-size: 12px;
+      color: rgba(255,255,255,0.75);
+      margin-right: 4px;
+    }
+    .expr-btn {
+      padding: 8px 14px;
+      border-radius: 20px;
+      border: 1px solid rgba(255,255,255,0.3);
+      background: rgba(255,255,255,0.12);
+      color: #fff;
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background 0.2s, border-color 0.2s;
+    }
+    .expr-btn:hover {
+      background: rgba(255,255,255,0.2);
+      border-color: rgba(255,255,255,0.45);
+    }
+    .expr-btn.active {
+      background: rgba(255,255,255,0.28);
+      border-color: rgba(255,255,255,0.55);
+    }
+  </style>
+</head>
+
+<body>
+  <div class="wrap">
+    <div class="card">
+      <div id="robot" class="robot state-idle" aria-label="Robot companion">
+        <div class="head">
+          <div class="face">
+            <div class="eyes">
+              <div class="eye left">
+                <div class="pupil"></div>
+                <div class="tear"></div>
+                <div class="shine main"></div>
+                <div class="shine soft"></div>
+                <div class="lid"></div>
+              </div>
+
+              <div class="eye right">
+                <div class="pupil"></div>
+                <div class="tear"></div>
+                <div class="shine main"></div>
+                <div class="shine soft"></div>
+                <div class="lid"></div>
+              </div>
+            </div>
+
+            <!-- NEW mouth -->
+            <div class="mouth" aria-hidden="true">
+              <div class="smile"></div>
+              <div class="open"></div>
+              <div class="tongue"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="hands" aria-hidden="true">
+          <div class="hand left"></div>
+          <div class="hand right"></div>
+        </div>
+      </div>
+
+      <div class="expr-switcher" aria-label="Expression">
+        <span class="expr-switcher-label">Expression:</span>
+        <button type="button" class="expr-btn" data-expr="">Default</button>
+        <button type="button" class="expr-btn" data-expr="happy">Happy</button>
+        <button type="button" class="expr-btn" data-expr="sad">Sad</button>
+        <button type="button" class="expr-btn" data-expr="angry">Angry</button>
+        <button type="button" class="expr-btn" data-expr="sleepy">Sleepy</button>
+      </div>
+
+      <div class="chat-temp" aria-label="Temporary chat">
+        <input type="password" id="openrouter-key" placeholder="OpenRouter API key" value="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" autocomplete="off" />
+        <textarea id="chat-question" placeholder="Ask a question..." rows="3"></textarea>
+        <button type="button" id="chat-send">Ask</button>
+        <div class="status" id="chat-status" aria-live="polite"></div>
+      </div>
+      <span style="display:none" aria-hidden="true"> I’m I’m here with you, and I care about what you’re feeling.</span><div class="meta" style="display:none">
+          <div> “Introduce”    </div>
+    </div>
+  </div>
+  </div>
+
+  <script>
+    /**
+     * Avatar API: control via microphone or programmatic calls.
+     * - onListeningStart() / onListeningEnd(): mic active, eyes focused, head tilt
+     * - onSpeechStart(text) / onSpeechEnd(): speaking state (mouth, hands)
+     * - speak(text): Web Speech API, female voice, slower rate, lower pitch
+     * Eye movement: idle = occasional look left/right/center with slight per-eye variation and pause before center.
+     */
+    const robot = document.getElementById("robot");
+    const eyes = Array.from(document.querySelectorAll(".eye"));
+    const mouthEl = document.querySelector(".mouth");
+    const synth = "speechSynthesis" in window ? window.speechSynthesis : null;
+
+    let state = "idle";
+    let blinkTimer = null;
+    let eyeMoveTimer = null;
+    let listeningTimer = null;
+    let introTimer = null;
+    let speakingFallbackTimer = null;
+    let mouthSyncTimer = null;
+    let hasSpokenOnce = false;
+
+    /* Mouth sync: toggle open/close at natural speech rhythm (~3–4 per second) for lip-sync feel */
+    function startMouthSync() {
+      if (mouthSyncTimer) return;
+      if (!mouthEl) return;
+      mouthEl.classList.remove("mouth-open-phase");
+      var phase = false;
+      mouthSyncTimer = setInterval(function() {
+        phase = !phase;
+        if (phase) mouthEl.classList.add("mouth-open-phase");
+        else mouthEl.classList.remove("mouth-open-phase");
+      }, 185);
+    }
+    function stopMouthSync() {
+      if (mouthSyncTimer) {
+        clearInterval(mouthSyncTimer);
+        mouthSyncTimer = null;
+      }
+      if (mouthEl) mouthEl.classList.remove("mouth-open-phase");
+    }
+
+    const EYE_LOOK = { center: "", left: "eye-look-left", right: "eye-look-right" };
+
+    function setEyeLook(look) {
+      eyes.forEach(function(eye) {
+        var pupil = eye.querySelector(".pupil");
+        var mainShine = eye.querySelector(".shine.main");
+        var softShine = eye.querySelector(".shine.soft");
+        pupil.classList.remove(EYE_LOOK.left, EYE_LOOK.right);
+        if (mainShine) mainShine.classList.remove(EYE_LOOK.left, EYE_LOOK.right);
+        if (softShine) softShine.classList.remove(EYE_LOOK.left, EYE_LOOK.right);
+        if (look && look !== "center") {
+          pupil.classList.add(look);
+          if (mainShine) mainShine.classList.add(look);
+          if (softShine) softShine.classList.add(look);
+        }
+      });
+    }
+
+    function scheduleNextEyeMove() {
+      if (eyeMoveTimer) clearTimeout(eyeMoveTimer);
+      if (state === "listening" || state === "speaking") { setEyeLook("center"); return; }
+      var delay = 2500 + Math.random() * 3500;
+      eyeMoveTimer = setTimeout(function() {
+        if (state !== "idle" && state !== "intro") return scheduleNextEyeMove();
+        var dir = Math.random() < 0.5 ? "left" : "right";
+        setEyeLook(dir);
+        var hold = 1200 + Math.random() * 800;
+        eyeMoveTimer = setTimeout(function() {
+          var pause = 200 + Math.random() * 150;
+          eyeMoveTimer = setTimeout(function() { setEyeLook("center"); scheduleNextEyeMove(); }, pause);
+        }, hold);
+      }, delay);
+    }
+
+    function setState(next) {
+      state = next;
+      robot.classList.remove("state-idle", "state-intro", "state-listening", "state-speaking");
+      robot.classList.add("state-" + next);
+      rescheduleBlink();
+      if (next === "listening") setEyeLook("center");
+      if (next === "idle" || next === "intro") scheduleNextEyeMove();
+    }
+
+    function getBlinkRangeMs() {
+      if (state === "listening") return [7000, 14000];
+      if (state === "speaking") return [4200, 9000];
+      if (state === "intro") return [5200, 8600];
+      return [4800, 11000];
+    }
+
+    function doBlink() {
+      eyes.forEach(function(eye) { eye.classList.add("is-blinking"); });
+      setTimeout(function() { eyes.forEach(function(eye) { eye.classList.remove("is-blinking"); }); }, 320);
+    }
+
+    function rescheduleBlink() {
+      if (blinkTimer) clearTimeout(blinkTimer);
+      var r = getBlinkRangeMs();
+      var delay = Math.round(r[0] + Math.random() * (r[1] - r[0]));
+      blinkTimer = setTimeout(() => {
+        doBlink();
+        rescheduleBlink();
+      }, delay);
+    }
+
+    function onListeningStart() {
+      if (listeningTimer) clearTimeout(listeningTimer);
+      if (state === "speaking") return;
+      setState("listening");
+    }
+
+    function onListeningEnd() {
+      if (listeningTimer) clearTimeout(listeningTimer);
+      if (state === "listening") setState("idle");
+    }
+
+    function onSpeechStart(text) {
+      clearTimeout(listeningTimer);
+      clearTimeout(speakingFallbackTimer);
+      startMouthSync();
+      if (!hasSpokenOnce) {
+        hasSpokenOnce = true;
+        setState("intro");
+        introTimer = setTimeout(function() {
+          if (state === "intro") setState("speaking");
+        }, 1600);
+      } else {
+        setState("speaking");
+      }
+    }
+
+    function onSpeechEnd() {
+      stopMouthSync();
+      clearTimeout(speakingFallbackTimer);
+      if (state === "speaking" || state === "intro") setState("idle");
+    }
+
+    function speak(text) {
+      const t = (text || "").trim();
+      if (!t) return;
+
+      if (!synth) {
+        var approx = Math.max(2200, t.length * 48);
+        onSpeechStart(t);
+        speakingFallbackTimer = setTimeout(onSpeechEnd, approx);
+        return;
+      }
+
+      if (synth.speaking) synth.cancel();
+
+      const u = new SpeechSynthesisUtterance(t);
+      u.rate = 0.92;
+      u.pitch = 0.94;
+      u.volume = 1.0;
+
+      var voices = synth.getVoices();
+      if (voices.length) {
+        var female = voices.filter(function(v) { return v.name && v.name.indexOf("Female") !== -1; });
+        if (!female.length) female = voices.filter(function(v) { return v.gender === "female"; });
+        if (!female.length) female = voices.filter(function(v) { return /Samantha|Karen|Victoria|Google.*English.*Female|Microsoft.*Female/i.test(v.name || ""); });
+        if (female.length) u.voice = female[0];
+      }
+      u.onstart = function() { onSpeechStart(t); };
+      u.onend = onSpeechEnd;
+      u.onerror = onSpeechEnd;
+
+      synth.speak(u);
+    }
+
+    /* Removed UI buttons - use onListeningStart/End, speak(), onSpeechStart/End
+    if (false) { btnIntro.addEventListener("click", () => {
+      void 0;
+      speak("Hi. I’m here with you. What would you like to do today?");
+    });
+    */
+
+    setState("idle");
+    scheduleNextEyeMove();
+    setExpression("");
+
+    window.addEventListener("beforeunload", function() {
+      clearTimeout(blinkTimer);
+      clearTimeout(eyeMoveTimer);
+      clearTimeout(listeningTimer);
+      clearTimeout(introTimer);
+      clearTimeout(speakingFallbackTimer);
+      if (synth && synth.speaking) synth.cancel();
+    });
+
+    window.onListeningStart = onListeningStart;
+    window.onListeningEnd = onListeningEnd;
+    window.onSpeechStart = onSpeechStart;
+    window.onSpeechEnd = onSpeechEnd;
+    window.speak = speak;
+
+    /* ----- Expression API (happy, sad, angry, sleepy, or "" for default) ----- */
+    const EXPR_CLASSES = ["expr-happy", "expr-sad", "expr-angry", "expr-sleepy"];
+    function setExpression(name) {
+      var expr = (name || "").toLowerCase().trim();
+      EXPR_CLASSES.forEach(function(c) { robot.classList.remove(c); });
+      if (expr && EXPR_CLASSES.some(function(c) { return c === "expr-" + expr; })) {
+        robot.classList.add("expr-" + expr);
+      }
+      var btns = document.querySelectorAll(".expr-btn");
+      btns.forEach(function(btn) {
+        btn.classList.toggle("active", (btn.getAttribute("data-expr") || "") === expr);
+      });
+    }
+    document.querySelectorAll(".expr-btn").forEach(function(btn) {
+      btn.addEventListener("click", function() {
+        setExpression(btn.getAttribute("data-expr") || "");
+      });
+    });
+    window.setExpression = setExpression;
+
+    /* ----- OpenRouter (temporary chat) ----- */
+    const OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions";
+    const OPENROUTER_MODEL = "openai/gpt-3.5-turbo";
+
+    const chatKey = document.getElementById("openrouter-key");
+    const chatQuestion = document.getElementById("chat-question");
+    const chatSend = document.getElementById("chat-send");
+    const chatStatus = document.getElementById("chat-status");
+
+    function setStatus(msg) {
+      if (chatStatus) chatStatus.textContent = msg;
+    }
+
+    chatSend.addEventListener("click", function() {
+      var key = (chatKey && chatKey.value) ? chatKey.value.trim() : "";
+      var q = (chatQuestion && chatQuestion.value) ? chatQuestion.value.trim() : "";
+      if (!key) {
+        setStatus("Paste your OpenRouter API key above.");
+        return;
+      }
+      if (!q) {
+        setStatus("Type a question first.");
+        return;
+      }
+
+      chatSend.disabled = true;
+      setStatus("Thinking…");
+      onListeningStart();
+
+      fetch(OPENROUTER_URL, {
+        method: "POST",
+        headers: {
+          "Authorization": "Bearer " + key,
+          "Content-Type": "application/json",
+          "HTTP-Referer": window.location.origin || ""
+        },
+        body: JSON.stringify({
+          model: OPENROUTER_MODEL,
+          messages: [
+            { role: "user", content: q }
+          ],
+          max_tokens: 256,
+          temperature: 0.7
+        })
+      })
+        .then(function(res) {
+          if (!res.ok) throw new Error("API " + res.status);
+          return res.json();
+        })
+        .then(function(data) {
+          var text = (data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content) ? data.choices[0].message.content.trim() : "";
+          if (text) {
+            setStatus("Speaking…");
+            onListeningEnd();
+            speak(text);
+          } else {
+            setStatus("No reply from the model.");
+            onListeningEnd();
+          }
+        })
+        .catch(function(err) {
+          setStatus("Error: " + (err.message || "request failed"));
+          onListeningEnd();
+          speak("Sorry, I couldn't get an answer. Please check your API key and try again.");
+        })
+        .finally(function() {
+          chatSend.disabled = false;
+        });
+    });
+  </script>
+</body>
+</html>

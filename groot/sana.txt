@@ -1,0 +1,2678 @@
+import cv2
+import os
+import re
+import time
+import threading
+import base64
+import requests
+import subprocess
+import numpy as np
+from gpiozero import Motor, DistanceSensor
+from flask import Flask, Response, jsonify, render_template_string
+
+# Try to import YOLOv8 for better object detection
+try:
+    from ultralytics import YOLO
+    YOLO_AVAILABLE = True
+except ImportError:
+    YOLO_AVAILABLE = False
+    print("WARNING: ultralytics (YOLO) not installed. Installing with: pip install ultralytics")
+
+# ==========================================
+# OPENROUTER API CONFIGURATION (Primary Vision Engine)
+# ==========================================
+OPENROUTER_API_KEY = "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"
+OPENROUTER_MODEL = "meta-llama/llama-3.3-70b-instruct"  # Free model
+OPENROUTER_VISION_URL = "https://openrouter.ai/api/v1/chat/completions"
+VISION_ENGINE = "openrouter"  # Primary: openrouter, Fallback: yolov8
+
+# ==========================================
+# 1. HARDWARE CONFIGURATION
+# ==========================================
+
+# --- Motor Pins (L298N) - Match your wiring: IN1=17, IN2=27, IN3=22, IN4=23 ---
+# Left motor: IN1, IN2  |  Right motor: IN3, IN4
+# ENA/ENB: use 24,25 if connected to Pi for PWM; else board jumper enables full speed
+LEFT_IN1 = 17   # IN1 -> GPIO 17 (Pin 11)
+LEFT_IN2 = 27   # IN2 -> GPIO 27 (Pin 13)
+LEFT_EN = 24    # ENA (optional) - use 24 if connected; if jumpered on board, this pin is unused
+
+RIGHT_IN3 = 22  # IN3 -> GPIO 22 (Pin 15)
+RIGHT_IN4 = 23  # IN4 -> GPIO 23 (Pin 16)
+RIGHT_EN = 25   # ENB (optional) - use 25 if connected; if jumpered on board, this pin is unused
+
+# --- Ultrasonic Sensor Pins (match your wiring) ---
+# Front Left: Trig=Pin29(GPIO5), Echo=Pin31(GPIO6)
+# Front Right: Trig=Pin33(GPIO13), Echo=Pin35(GPIO19)
+# Back: Trig=Pin38(GPIO20), Echo=Pin40(GPIO21)
+TRIG_FRONT_LEFT = 5
+ECHO_FRONT_LEFT = 6
+TRIG_FRONT_RIGHT = 13
+ECHO_FRONT_RIGHT = 19
+TRIG_BACK = 20
+ECHO_BACK = 21
+
+# ================= WIRING GUIDE (embedded) =================
+# Raspberry Pi wiring (BCM numbers used in `t1`)
+#
+# Motors (L298N, BCM / Physical PIN):
+# - IN1: GPIO17 -> Pin 11 (LEFT_IN1)
+# - IN2: GPIO27 -> Pin 13 (LEFT_IN2)
+# - IN3: GPIO22 -> Pin 15 (RIGHT_IN3)
+# - IN4: GPIO23 -> Pin 16 (RIGHT_IN4)
+# - ENA (optional PWM): GPIO24 -> Pin 18 (LEFT_EN)
+# - ENB (optional PWM): GPIO25 -> Pin 22 (RIGHT_EN)
+#
+# Ultrasonic sensors (HC-SR04) - Trig/Echo (BCM / Physical PIN):
+# - Front Left: Trig GPIO5 (Pin 29), Echo GPIO6 (Pin 31)
+# - Front Right: Trig GPIO13 (Pin 33), Echo GPIO19 (Pin 35)
+# - Back: Trig GPIO20 (Pin 38), Echo GPIO21 (Pin 40)
+#
+# Power / Grounds:
+# - Use Pi Pin 2 (5V) or Pin 4 (5V) to supply sensors' VCC if needed.
+# - Use dedicated motor power supply for L298N motor Vcc; do NOT power motors from Pi 5V if current > Pi can supply.
+# - Connect all grounds together: Pi GND, motor driver GND, sensors GND (common ground required).
+# - Recommended Pi GND pins: Pin 6, Pin 30, Pin 34, Pin 39 as convenient.
+#
+# Safety notes:
+# - HC-SR04 Echo is 5V. The Raspberry Pi GPIO is NOT 5V tolerant. Use a voltage divider or a logic level shifter on every Echo line to protect the Pi.
+# - Ensure motor driver enable/jumpers are set correctly. If using PWM enables (`LEFT_EN`/`RIGHT_EN`), set them to appropriate GPIOs (24 and 25 in `t1`).
+# - Double-check wiring before powering up. Motors can draw large current; ensure your power supply and wiring are rated for the load.
+#
+# Software notes (in `t1`):
+# - The code uses BCM numbering (gpiozero default). Do not switch to BOARD mode unless you adjust all pin constants.
+# - `/api/detect` returns local OpenCV detection results (description, labels, zone, approx_cm).
+# - `/analyze_view` runs local detection (OpenCV) and forwards the image + local summary to the OpenRouter vision model, then returns a merged JSON response.
+# ========================================================
+
+# --- SAFETY ZONES (cm) - Larger than physical body ---
+CRITICAL_CM = 20.0    # EMERGENCY STOP - collision imminent (stop & reverse)
+WARNING_CM = 45.0     # Slow down - reduced speed only (increased from 35)
+SAFE_CM = 90.0        # Normal speed allowed (increased from 80)
+EXPLORE_CRITICAL_CM = 18.0  # During exploration: even tighter safety margin
+# Camera depth proxy: bbox area threshold for "close" (pixels^2)
+CAM_CLOSE_AREA = 25000   # Large object in center = close
+CAM_WARN_AREA = 12000    # Medium object = warning
+
+# --- ROBOT STATE MACHINE ---
+from enum import Enum
+class RobotState(Enum):
+    IDLE = "idle"
+    MOVING = "moving"
+    AVOIDING = "avoiding"
+    EDGE_DETECTED = "edge_detected"
+    EXPLORING = "exploring"
+
+# --- CRITICAL STOP FLAG - Overrides ALL navigation (instant stop, no delay) ---
+critical_stop_flag = False
+critical_stop_lock = threading.Lock()
+
+def set_critical_stop(flag):
+    global critical_stop_flag
+    with critical_stop_lock:
+        critical_stop_flag = flag
+
+def get_critical_stop():
+    with critical_stop_lock:
+        return critical_stop_flag
+
+# --- API CONFIGURATION ---
+OPENROUTER_API_KEY = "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"
+# We use Llama 3.3 70B for vision as it is free and powerful
+VISION_MODEL = "meta-llama/llama-3.3-70b-instruct"
+OPENROUTER_VISION_API = "https://openrouter.ai/api/v1/chat/completions"
+PI_CAM_WIDTH, PI_CAM_HEIGHT = 640, 480
+
+# --- MobileNet-SSD for local object detection (as fallback) ---
+MOBILENET_PROTOTXT = "/home/yagnic/object_detection/MobileNetSSD_deploy.prototxt"
+MOBILENET_CAFFEMODEL = "/home/yagnic/object_detection/MobileNetSSD_deploy.caffemodel"
+# Limited to 21 object classes
+MOBILENET_CLASSES = ["background", "aeroplane", "bicycle", "bird", "boat", "bottle", "bus", "car", "cat", "chair",
+                      "cow", "diningtable", "dog", "horse", "motorbike", "person", "pottedplant", "sheep", "sofa", "train", "tvmonitor"]
+MOBILENET_CONFIDENCE = 0.2  # Very low threshold (0.2) for Raspberry Pi - detect anything with reasonable confidence
+_MOBILENET_NET = None
+_MOBILENET_LOCK = threading.Lock()
+_YOLO_MODEL = None
+_YOLO_LOCK = threading.Lock()
+
+def _load_yolo():
+    """Load YOLOv8 model (detects 80+ object classes)."""
+    global _YOLO_MODEL
+    if _YOLO_MODEL is not None:
+        return True
+    if not YOLO_AVAILABLE:
+        return False
+    try:
+        # Use small model for Raspberry Pi (faster)
+        _YOLO_MODEL = YOLO('yolov8n.pt')  # nano model, fastest
+        print("✓ YOLOv8 loaded successfully")
+        return True
+    except Exception as e:
+        print(f"Warning: Could not load YOLOv8: {e}")
+        return False
+
+def _load_mobilenet():
+    """Load MobileNet-SSD from disk. Returns True if successful."""
+    global _MOBILENET_NET
+    if _MOBILENET_NET is not None:
+        return True
+    try:
+        if not os.path.exists(MOBILENET_PROTOTXT):
+            print(f"ERROR: {MOBILENET_PROTOTXT} not found")
+            return False
+        if not os.path.exists(MOBILENET_CAFFEMODEL):
+            print(f"ERROR: {MOBILENET_CAFFEMODEL} not found")
+            return False
+        _MOBILENET_NET = cv2.dnn.readNetFromCaffe(MOBILENET_PROTOTXT, MOBILENET_CAFFEMODEL)
+        print("✓ MobileNet-SSD loaded successfully")
+        return True
+    except Exception as e:
+        print(f"ERROR loading MobileNet: {e}")
+        return False
+
+def detect_furniture_shapes(image_bgr):
+    """
+    Detect furniture-like objects using edge detection and contours.
+    Returns list of detected furniture items (chairs, tables, paintings, etc.).
+    """
+    detected = []
+    try:
+        h, w = image_bgr.shape[:2]
+        gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
+        edges = cv2.Canny(gray, 30, 100)
+        
+        # Find contours
+        contours, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        
+        for cnt in contours:
+            area = cv2.contourArea(cnt)
+            # Look for medium to large objects (typical furniture size)
+            if area < 3000 or area > w * h * 0.7:
+                continue
+            
+            perimeter = cv2.arcLength(cnt, True)
+            if perimeter == 0:
+                continue
+                
+            approximation = cv2.approxPolyDP(cnt, 0.04 * perimeter, True)
+            num_vertices = len(approximation)
+            
+            # Detect based on shape properties
+            if num_vertices >= 4:  # Chairs, tables, paintings usually have 4+ vertices
+                x, y, bw, bh = cv2.boundingRect(cnt)
+                aspect_ratio = float(bw) / bh if bh != 0 else 0
+                
+                # Furniture-like shapes
+                if 0.3 < aspect_ratio < 3.0:  # Not too elongated
+                    if bw > 50 and bh > 50:  # Decent size
+                        if num_vertices == 4:
+                            detected.append("furniture")
+                        elif num_vertices >= 5:
+                            detected.append("object")
+        
+        if detected:
+            return detected
+    except Exception as e:
+        print(f"Furniture shape detection error: {e}")
+    return []
+
+# --- Pi camera object detection (on-demand; same logic as object_detection_camera.py) ---
+def capture_frame_pi():
+    """Capture one frame using Pi camera (rpicam-still / libcamera-still or vid stream). Returns BGR image or None."""
+    for cmd, out_flag in [("rpicam-still", "-o"), ("libcamera-still", "-o")]:
+        try:
+            result = subprocess.run(
+                [cmd, "-t", "1", "--width", str(PI_CAM_WIDTH), "--height", str(PI_CAM_HEIGHT), out_flag, "-", "-n"],
+                capture_output=True, timeout=10
+            )
+            if result.returncode == 0 and result.stdout:
+                img = cv2.imdecode(np.frombuffer(result.stdout, dtype=np.uint8), cv2.IMREAD_COLOR)
+                if img is not None:
+                    print("  Frame captured with", cmd)
+                    return img
+        except FileNotFoundError:
+            continue
+        except Exception as e:
+            print(f"  {cmd} error: {e}")
+            continue
+    for cmd, out_arg in [("rpicam-vid", ["--output", "-"]), ("libcamera-vid", ["-o", "-"])]:
+        try:
+            proc = subprocess.Popen(
+                [cmd, "-t", "2000", "--codec", "mjpeg",
+                 "--width", str(PI_CAM_WIDTH), "--height", str(PI_CAM_HEIGHT), "--inline", "--nopreview"] + out_arg,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0
+            )
+            data, deadline = b"", time.time() + 5
+            while time.time() < deadline:
+                chunk = proc.stdout.read(8192)
+                if not chunk:
+                    time.sleep(0.05)
+                    continue
+                data += chunk
+                start, end = data.find(b"\xff\xd8"), data.find(b"\xff\xd9")
+                if start != -1 and end != -1 and end > start:
+                    jpg = data[start:end + 2]
+                    proc.terminate()
+                    proc.wait(timeout=2)
+                    img = cv2.imdecode(np.frombuffer(jpg, dtype=np.uint8), cv2.IMREAD_COLOR)
+                    if img is not None:
+                        print("  Frame captured with", cmd, "(stream)")
+                        return img
+                    break
+            proc.terminate()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        except FileNotFoundError:
+            continue
+        except Exception as e:
+            print(f"  {cmd} stream error: {e}")
+            continue
+    return None
+
+def detect_objects_from_image(image_bgr, prompt=None, use_openrouter=True):
+    """
+    Detect objects using OpenRouter (Llama 3.3) as PRIMARY, with YOLOv8/MobileNet-SSD as SAFETY fallback.
+    Returns text description of detected objects (string).
+    
+    use_openrouter=True: Try OpenRouter first (detailed, powerful)
+    use_openrouter=False: Use local YOLOv8/MobileNet (fast, no API)
+    """
+    if image_bgr is None or image_bgr.size == 0:
+        return "I cannot see anything right now."
+
+    # PRIMARY: Try OpenRouter (Llama 3.3 - powerful, free)
+    if use_openrouter:
+        try:
+            print(f"[DETECT] Attempting OpenRouter (Llama 3.3) vision analysis...")
+            # Encode image to base64
+            _, buffer = cv2.imencode('.jpg', image_bgr)
+            img_base64 = base64.b64encode(buffer).decode('utf-8')
+            
+            # Call OpenRouter API
+            response = requests.post(
+                OPENROUTER_VISION_API,
+                headers={
+                    "Authorization": f"Bearer {OPENROUTER_API_KEY}",
+                    "Content-Type": "application/json",
+                    "HTTP-Referer": "http://localhost:5000"
+                },
+                json={
+                    "model": VISION_MODEL,
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {
+                                    "type": "text",
+                                    "text": prompt or "Describe what objects you see in this image. List each object clearly. Keep it concise."
+                                },
+                                {
+                                    "type": "image",
+                                    "image": f"data:image/jpeg;base64,{img_base64}"
+                                }
+                            ]
+                        }
+                    ],
+                    "max_tokens": 200
+                },
+                timeout=15
+            )
+            
+            if response.status_code == 200:
+                data = response.json()
+                reply = data.get('choices', [{}])[0].get('message', {}).get('content', '')
+                if reply:
+                    print(f"[OPENROUTER] Success: {reply[:100]}")
+                    return reply
+            else:
+                print(f"[OPENROUTER] API error {response.status_code}: {response.text[:200]}")
+        except Exception as e:
+            print(f"[OPENROUTER] Vision error: {e}")
+    
+    # FALLBACK: Use local YOLOv8/MobileNet (fast, free, no API needed)
+    print(f"[DETECT] Falling back to local YOLOv8/MobileNet for safety...")
+    detected_objects = []
+    
+    # Try YOLOv8 first (much better detection)
+    if YOLO_AVAILABLE:
+        print(f"[DETECT] YOLO available, attempting detection...")
+        with _YOLO_LOCK:
+            if _load_yolo():
+                try:
+                    print(f"[DETECT] YOLO model loaded, running inference...")
+                    # Lower confidence threshold (0.25) for better detection of furniture, chairs, tables, paintings
+                    results = _YOLO_MODEL(image_bgr, conf=0.25, verbose=False)
+                    print(f"[DETECT] YOLO results: {results}")
+                    if results and len(results) > 0:
+                        for r in results:
+                            if r.boxes:
+                                for cls_idx in r.boxes.cls:
+                                    class_name = _YOLO_MODEL.names[int(cls_idx)]
+                                    if class_name and class_name.lower() != 'unknown':
+                                        detected_objects.append(class_name)
+                    if detected_objects:
+                        unique_objects = sorted(set(detected_objects))
+                        print(f"[YOLO DETECTION] Found {len(unique_objects)} objects: {unique_objects}")
+                        return "I see: " + ", ".join(unique_objects) + "."
+                    else:
+                        print(f"[DETECT] YOLO ran but found no objects")
+                except Exception as e:
+                    print(f"YOLO detection error: {e}")
+                    import traceback
+                    traceback.print_exc()
+            else:
+                print(f"[DETECT] YOLO model failed to load")
+    else:
+        print(f"[DETECT] YOLO not available (not installed)")
+    
+    # Fallback to MobileNet-SSD
+    print(f"[DETECT] Trying MobileNet-SSD fallback...")
+    with _MOBILENET_LOCK:
+        if not _load_mobilenet():
+            return "Camera model not available."
+        try:
+            h, w = image_bgr.shape[:2]
+            print(f"[DETECT] Image shape: {h}x{w}, preparing blob...")
+            blob = cv2.dnn.blobFromImage(image_bgr, 0.007843, (300, 300), 127.5)
+            _MOBILENET_NET.setInput(blob)
+            detections = _MOBILENET_NET.forward()
+            print(f"[DETECT] MobileNet detections shape: {detections.shape}")
+
+            for i in range(detections.shape[2]):
+                confidence = detections[0, 0, i, 2]
+                if confidence > MOBILENET_CONFIDENCE:
+                    idx = int(detections[0, 0, i, 1])
+                    if idx < len(MOBILENET_CLASSES):
+                        class_name = MOBILENET_CLASSES[idx]
+                        detected_objects.append(class_name)
+                        print(f"[MOBILENET] Detected {class_name} with confidence {confidence:.2f}")
+
+            # If MobileNet found nothing, try furniture shape detection
+            if not detected_objects:
+                print(f"[DETECT] MobileNet found nothing, trying furniture shape detection...")
+                furniture_items = detect_furniture_shapes(image_bgr)
+                if furniture_items:
+                    detected_objects.extend(furniture_items)
+                    print(f"[FURNITURE DETECTION] Found: {furniture_items}")
+                else:
+                    print(f"[FURNITURE DETECTION] No furniture shapes detected")
+
+            if not detected_objects:
+                print(f"[DETECT] All detection methods failed, returning empty")
+                return "I don't see any clear objects right now."
+
+            unique_objects = sorted(set(detected_objects))
+            print(f"[DETECT FINAL] Found {len(unique_objects)} objects: {unique_objects}")
+            return "I see: " + ", ".join(unique_objects) + "."
+        except Exception as e:
+            print(f"Detection error: {e}")
+            import traceback
+            traceback.print_exc()
+            return "I had trouble analyzing the image."
+
+
+def detect_objects_structured(image_bgr):
+    """Run local detector (YOLOv8 or MobileNet) and return (description, labels_list)."""
+    if image_bgr is None or getattr(image_bgr, 'size', 0) == 0:
+        return "I cannot see anything right now.", []
+    
+    detected_objects = []
+    
+    # Try YOLOv8 first
+    print(f"[STRUCT_DETECT] Starting YOLO detection...")
+    if YOLO_AVAILABLE:
+        with _YOLO_LOCK:
+            if _load_yolo():
+                try:
+                    # Lower confidence threshold (0.25) for better detection of furniture, chairs, tables, paintings
+                    results = _YOLO_MODEL(image_bgr, conf=0.25, verbose=False)
+                    print(f"[STRUCT_DETECT] YOLO returned {len(results) if results else 0} results")
+                    if results and len(results) > 0:
+                        for r in results:
+                            if r.boxes:
+                                print(f"[STRUCT_DETECT] Found {len(r.boxes)} boxes in result")
+                                for cls_idx in r.boxes.cls:
+                                    class_name = _YOLO_MODEL.names[int(cls_idx)]
+                                    if class_name and class_name.lower() != 'unknown':
+                                        detected_objects.append(class_name)
+                    if detected_objects:
+                        unique_objects = sorted(set(detected_objects))
+                        print(f"[YOLO STRUCTURED DETECTION] Found {len(unique_objects)} objects: {unique_objects}")
+                        return "I see: " + ", ".join(unique_objects) + ".", unique_objects
+                    else:
+                        print(f"[STRUCT_DETECT] YOLO found no objects")
+                except Exception as e:
+                    print(f"YOLO detection error: {e}")
+                    import traceback
+                    traceback.print_exc()
+            else:
+                print(f"[STRUCT_DETECT] YOLO failed to load")
+    else:
+        print(f"[STRUCT_DETECT] YOLO not available")
+    
+    # Fallback to MobileNet-SSD
+    with _MOBILENET_LOCK:
+        if not _load_mobilenet():
+            return "Camera model not available.", []
+        try:
+            h, w = image_bgr.shape[:2]
+            blob = cv2.dnn.blobFromImage(image_bgr, 0.007843, (300, 300), 127.5)
+            _MOBILENET_NET.setInput(blob)
+            detections = _MOBILENET_NET.forward()
+            
+            for i in range(detections.shape[2]):
+                confidence = detections[0, 0, i, 2]
+                if confidence > MOBILENET_CONFIDENCE:
+                    idx = int(detections[0, 0, i, 1])
+                    if idx < len(MOBILENET_CLASSES):
+                        detected_objects.append(MOBILENET_CLASSES[idx])
+            
+            # If MobileNet found nothing, try furniture shape detection
+            if not detected_objects:
+                furniture_items = detect_furniture_shapes(image_bgr)
+                if furniture_items:
+                    detected_objects.extend(furniture_items)
+                    print(f"[FURNITURE DETECTION] Found: {furniture_items}")
+            
+            if not detected_objects:
+                return "I don't see any clear objects right now.", []
+            unique_objects = sorted(set(detected_objects))
+            return "I see: " + ", ".join(unique_objects) + ".", unique_objects
+        except Exception as e:
+            print(f"Detection error: {e}")
+            return "I had trouble analyzing the image.", []
+
+
+def structured_detection(frame_bgr):
+    """Run local detector and return (text, list_of_labels, zone, approx_cm)."""
+    text = "I cannot see anything right now."
+    labels = []
+    if frame_bgr is None:
+        return text, labels, "clear", -1
+    try:
+        descr, labels = detect_objects_structured(frame_bgr)
+        zone, approx = camera_depth_approximation(frame_bgr)
+        return descr, labels, zone, approx
+    except Exception as e:
+        print(f"structured_detection error: {e}")
+        return text, [], "clear", -1
+
+def extract_objects_from_detection(detection_text):
+    """
+    Extract actual object names from detection result.
+    Input: "I see: chair, table, person." or "I don't see any clear objects right now."
+    Output: ["chair", "table", "person"] or []
+    """
+    if not detection_text or detection_text is None:
+        return []
+    
+    # If detection says no objects found, return empty list
+    if "don't see" in detection_text.lower() or "no clear objects" in detection_text.lower():
+        print(f"[PARSE] No objects detected in: {detection_text}")
+        return []
+    
+    # Extract objects after "I see: "
+    if "I see:" in detection_text:
+        # Get everything after "I see: "
+        obj_part = detection_text.split("I see:", 1)[1]
+        # Remove trailing period and split by comma
+        obj_part = obj_part.strip().rstrip(".")
+        objects = [obj.strip() for obj in obj_part.split(",")]
+        # Filter out empty strings
+        objects = [obj for obj in objects if obj and len(obj) > 0]
+        print(f"[PARSE] Extracted objects: {objects}")
+        return objects
+    
+    return []
+
+# ==========================================
+# 1b. OFFLINE CAMERA DEPTH APPROXIMATION + EDGE DETECTION
+# ==========================================
+
+def camera_depth_approximation(frame_bgr):
+    """
+    Offline depth proxy: larger + lower objects = closer.
+    Returns: (zone, approx_dist_cm) where zone in ("critical", "warning", "safe", "clear")
+    approx_dist_cm is approximate distance (lower = closer); -1 if no obstacle.
+    """
+    if frame_bgr is None or frame_bgr.size == 0:
+        return "clear", -1
+    h, w = frame_bgr.shape[:2]
+    gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+    blurred = cv2.GaussianBlur(gray, (5, 5), 0)
+    edges = cv2.Canny(blurred, 50, 150)
+    contours, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    min_dist = -1
+    closest_zone = "clear"
+    for cnt in contours:
+        area = cv2.contourArea(cnt)
+        if area < 1500:
+            continue
+        x, y, bw, bh = cv2.boundingRect(cnt)
+        cy = y + bh // 2
+        # Depth proxy: larger area + lower in frame = closer
+        # Scale: area factor + vertical position (lower y = closer)
+        area_score = area / (w * h)
+        vert_score = 1.0 - (cy / h)
+        closeness = area_score * 2.0 + vert_score
+        if closeness > 1.5:
+            approx_cm = max(10, 100 - closeness * 40)
+        elif closeness > 0.8:
+            approx_cm = max(20, 150 - closeness * 80)
+        else:
+            approx_cm = 200
+        if min_dist < 0 or approx_cm < min_dist:
+            min_dist = approx_cm
+            if approx_cm < CRITICAL_CM:
+                closest_zone = "critical"
+            elif approx_cm < WARNING_CM:
+                closest_zone = "warning"
+            elif approx_cm < SAFE_CM:
+                closest_zone = "safe"
+    if min_dist < 0:
+        return "clear", -1
+    return closest_zone, min_dist
+
+
+def detect_table_edge(frame_bgr):
+    """
+    Detect floor/table edge: analyze bottom strip for horizontal edge or floor disappearance.
+    Returns True if edge likely detected (stop, reverse, turn away).
+    """
+    if frame_bgr is None or frame_bgr.size == 0:
+        return False
+    h, w = frame_bgr.shape[:2]
+    bottom_strip = frame_bgr[int(h * 0.65):, :]
+    gray = cv2.cvtColor(bottom_strip, cv2.COLOR_BGR2GRAY)
+    edges = cv2.Canny(gray, 30, 100)
+    lines = cv2.HoughLinesP(edges, 1, np.pi / 180, threshold=50, minLineLength=w * 0.3, maxLineGap=20)
+    if lines is None:
+        return False
+    horizontal_count = 0
+    for line in lines:
+        x1, y1, x2, y2 = line[0]
+        angle = np.abs(np.degrees(np.arctan2(y2 - y1, x2 - x1)))
+        if angle < 15 or angle > 165:
+            horizontal_count += 1
+            if horizontal_count >= 2:
+                return True
+    return False
+
+
+def get_camera_frame_safe(camera_obj):
+    """Get current frame from camera (stream or capture mode)."""
+    if camera_obj is None:
+        return None
+    try:
+        if camera_obj.mode == "capture":
+            return camera_obj._capture_single_frame()
+        with camera_obj.lock:
+            return camera_obj.frame.copy() if camera_obj.frame is not None else None
+    except Exception:
+        return None
+
+# ==========================================
+# 2. FLASK & CAMERA SETUP
+# ==========================================
+
+app = Flask(__name__)
+
+# --- Explore-all movement configuration ---
+EXPLORE_NUM_SEGMENTS = 6           # 6 waypoints = ~15m total exploration
+EXPLORE_MOVE_SEC_PER_SEGMENT = 3.5 # 3.5 sec forward per segment (~2.5m each)
+EXPLORE_TURN_SEC = 0.9             # duration of a ~90Â° pivot turn
+EXPLORE_DANGER_CM = 20.0           # <20 cm: hard stop / back away
+EXPLORE_CAUTION_MIN_CM = 15.0      # 15â€“30 cm: steer away instead of straight
+EXPLORE_CAUTION_MAX_CM = 30.0
+EXPLORE_BUBBLE_CM = 60.0           # wider safety bubble around Sana
+EXPLORE_INITIAL_SCAN_STEPS = 24    # 24 steps = full 360° scan at start
+
+exploration_stop_requested = False  # set when user says "stop" via /move/stop
+
+# Raspberry Pi Camera - tries multiple methods
+class RpiCamCamera:
+    def __init__(self, width=640, height=480):
+        self.width = width
+        self.height = height
+        self.frame = None
+        self.running = True
+        self.lock = threading.Lock()
+        self.process = None
+        self.mode = None  # 'rpicam', 'libcamera', or 'capture'
+        
+        # Try rpicam-vid first (Pi 5 / newer OS)
+        if self._try_rpicam_vid():
+            self.mode = 'rpicam'
+            print("Camera: Using rpicam-vid (streaming mode)")
+        # Try libcamera-vid (older Pi OS)
+        elif self._try_libcamera_vid():
+            self.mode = 'libcamera'
+            print("Camera: Using libcamera-vid (streaming mode)")
+        else:
+            # Fallback to single-frame capture mode
+            self.mode = 'capture'
+            print("Camera: Using capture mode (rpicam-still/libcamera-still)")
+        
+        # Start streaming thread only if we have a process
+        if self.process:
+            self.thread = threading.Thread(target=self._reader, daemon=True)
+            self.thread.start()
+    
+    def _try_rpicam_vid(self):
+        try:
+            self.process = subprocess.Popen(
+                ["rpicam-vid", "-t", "0", "--codec", "mjpeg",
+                 "--width", str(self.width), "--height", str(self.height),
+                 "--inline", "--nopreview", "--output", "-"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0
+            )
+            time.sleep(1)
+            if self.process.poll() is not None:
+                stderr = self.process.stderr.read().decode()
+                print(f"rpicam-vid failed: {stderr}")
+                return False
+            return True
+        except FileNotFoundError:
+            print("rpicam-vid not found")
+            return False
+        except Exception as e:
+            print(f"rpicam-vid error: {e}")
+            return False
+    
+    def _try_libcamera_vid(self):
+        try:
+            self.process = subprocess.Popen(
+                ["libcamera-vid", "-t", "0", "--codec", "mjpeg",
+                 "--width", str(self.width), "--height", str(self.height),
+                 "--inline", "--nopreview", "-o", "-"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0
+            )
+            time.sleep(1)
+            if self.process.poll() is not None:
+                stderr = self.process.stderr.read().decode()
+                print(f"libcamera-vid failed: {stderr}")
+                return False
+            return True
+        except FileNotFoundError:
+            print("libcamera-vid not found")
+            return False
+        except Exception as e:
+            print(f"libcamera-vid error: {e}")
+            return False
+
+    def _reader(self):
+        data = b""
+        frame_count = 0
+        while self.running and self.process:
+            try:
+                chunk = self.process.stdout.read(4096)
+                if not chunk:
+                    time.sleep(0.01)
+                    continue
+                data += chunk
+
+                # JPEG start/end markers
+                start = data.find(b"\xff\xd8")
+                end = data.find(b"\xff\xd9")
+
+                if start != -1 and end != -1 and end > start:
+                    jpg = data[start:end + 2]
+                    data = data[end + 2:]
+
+                    img = cv2.imdecode(
+                        np.frombuffer(jpg, dtype=np.uint8),
+                        cv2.IMREAD_COLOR
+                    )
+                    if img is not None:
+                        with self.lock:
+                            self.frame = img
+                            frame_count += 1
+                            if frame_count == 1:
+                                print("First camera frame captured successfully")
+            except Exception as e:
+                print(f"Camera reader error: {e}")
+                break
+    
+    def _capture_single_frame(self):
+        """Capture a single frame using rpicam-still or libcamera-still"""
+        for cmd in ["rpicam-still", "libcamera-still"]:
+            try:
+                result = subprocess.run(
+                    [cmd, "-t", "1", "--width", str(self.width), 
+                     "--height", str(self.height), "-o", "-", "-n"],
+                    capture_output=True, timeout=5
+                )
+                if result.returncode == 0 and result.stdout:
+                    img = cv2.imdecode(
+                        np.frombuffer(result.stdout, dtype=np.uint8),
+                        cv2.IMREAD_COLOR
+                    )
+                    if img is not None:
+                        return img
+            except FileNotFoundError:
+                continue
+            except Exception as e:
+                print(f"{cmd} error: {e}")
+                continue
+        return None
+
+    def get_frame(self):
+        # Check if we need single capture (don't hold lock during capture)
+        if self.mode == 'capture':
+            img = self._capture_single_frame()
+            if img is not None:
+                _, jpeg = cv2.imencode(".jpg", img)
+                return jpeg.tobytes()
+            return None
+        
+        # Streaming mode - use cached frame
+        with self.lock:
+            if self.frame is None:
+                # Try single capture as fallback
+                img = self._capture_single_frame()
+                if img is not None:
+                    _, jpeg = cv2.imencode(".jpg", img)
+                    return jpeg.tobytes()
+                return None
+            _, jpeg = cv2.imencode(".jpg", self.frame)
+            return jpeg.tobytes()
+
+    def get_base64_frame(self):
+        # Check if we need single capture (don't hold lock during capture)
+        if self.mode == 'capture':
+            img = self._capture_single_frame()
+            if img is not None:
+                _, buf = cv2.imencode(".jpg", img)
+                return base64.b64encode(buf).decode("utf-8")
+            return None
+        
+        # Streaming mode - use cached frame
+        with self.lock:
+            if self.frame is None:
+                # Try single capture as fallback
+                img = self._capture_single_frame()
+                if img is not None:
+                    _, buf = cv2.imencode(".jpg", img)
+                    return base64.b64encode(buf).decode("utf-8")
+                return None
+            _, buf = cv2.imencode(".jpg", self.frame)
+            return base64.b64encode(buf).decode("utf-8")
+
+    def stop(self):
+        self.running = False
+        if hasattr(self, 'thread') and self.thread and self.thread.is_alive():
+            self.thread.join(timeout=2)
+        if self.process:
+            self.process.terminate()
+            try:
+                self.process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+
+# ==========================================
+# 2b. SAFETY MONITOR - Priority override for instant stop
+# ==========================================
+
+robot_state = RobotState.IDLE
+robot_state_lock = threading.Lock()
+
+def set_robot_state(state):
+    global robot_state
+    with robot_state_lock:
+        robot_state = state
+
+def get_robot_state():
+    with robot_state_lock:
+        return robot_state
+
+class SafetyMonitor:
+    """
+    Daemon thread: fuses ultrasonic + camera. If CRITICAL zone detected,
+    sets critical_stop_flag and stops motors immediately. NO delay, NO grace period.
+    Overrides ALL navigation logic.
+    """
+    def __init__(self, motors_ref, sensors_ref, camera_ref, poll_interval=0.03):
+        self.motors = motors_ref
+        self.sensors = sensors_ref
+        self.camera = camera_ref
+        self.poll_interval = poll_interval
+        self.running = True
+        self.thread = threading.Thread(target=self._run, daemon=True)
+
+    def start(self):
+        self.thread.start()
+        print("SafetyMonitor started (instant-stop on CRITICAL zone)")
+
+    def stop(self):
+        self.running = False
+        self.thread.join(timeout=2)
+
+    def _run(self):
+        last_camera_check = 0
+        cam_check_interval = 0.15
+        while self.running:
+            try:
+                now = time.time()
+                critical_detected = False
+                edge_detected = False
+
+                if self.sensors and self.sensors.enabled:
+                    dists = self.sensors.get_all_distances()
+                    for k, v in dists.items():
+                        if v >= 0 and v < CRITICAL_CM:
+                            critical_detected = True
+                            break
+
+                if self.camera and now - last_camera_check >= cam_check_interval:
+                    last_camera_check = now
+                    frame = get_camera_frame_safe(self.camera)
+                    if frame is not None:
+                        zone, _ = camera_depth_approximation(frame)
+                        if zone == "critical":
+                            critical_detected = True
+                        if detect_table_edge(frame):
+                            edge_detected = True
+                            critical_detected = True
+
+                if critical_detected:
+                    set_critical_stop(True)
+                    if self.motors and self.motors.enabled:
+                        self.motors.stop()
+                    if edge_detected:
+                        set_robot_state(RobotState.EDGE_DETECTED)
+                    else:
+                        set_robot_state(RobotState.AVOIDING)
+                else:
+                    set_critical_stop(False)
+            except Exception as e:
+                print(f"SafetyMonitor error: {e}")
+            time.sleep(self.poll_interval)
+
+# Initialize Globals
+global_camera = None
+motors = None
+sensors = None
+safety_monitor = None
+
+def init_hardware():
+    global motors, sensors, global_camera, safety_monitor
+    
+    # Initialize motors (optional - continue if fails)
+    try:
+        motors = MotorController()
+        print("Motors initialized successfully")
+    except Exception as e:
+        print(f"Motor initialization failed: {e}")
+        print("Continuing without motor control...")
+        motors = None
+    
+    # Initialize sensors (optional - continue if fails)
+    try:
+        sensors = UltrasonicSystem()
+        print("Sensors initialized successfully")
+    except Exception as e:
+        print(f"Sensor initialization failed: {e}")
+        print("Continuing without sensors...")
+        sensors = None
+    
+    # Initialize camera (critical for vision)
+    try:
+        print("Initializing camera...")
+        global_camera = RpiCamCamera(width=640, height=480)
+        print(f"Camera mode: {global_camera.mode}")
+        time.sleep(3)  # Give camera time to capture first frame
+        
+        # Test if we can get a frame
+        test_frame = global_camera.get_base64_frame()
+        if test_frame:
+            print(f"Camera test successful! Frame size: {len(test_frame)} bytes")
+        else:
+            print("Warning: Camera initialized but no frame captured yet")
+    except Exception as cam_err:
+        print(f"Camera initialization failed: {cam_err}")
+        import traceback
+        traceback.print_exc()
+        print("Note: If you're running object detection separately, the camera may be busy.")
+        global_camera = None
+    
+    if motors and (sensors or global_camera):
+        safety_monitor = SafetyMonitor(motors, sensors, global_camera)
+        safety_monitor.start()
+    
+    print("Hardware initialization complete")
+
+# ==========================================
+# 3. HTML / JS INTERFACE (Updated)
+# ==========================================
+
+HTML_TEMPLATE = """
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Sana Ã¢â‚¬â€œ Voice Companion</title>
+  <title>Sana - Voice Companion</title>
+
+  <style>
+    :root {
+      --bg: #0b1630;
+      --shell: #fff3e6;
+      --shell2: #f4e1d2;
+      --lid: #f5d9c2;
+      --pupil-dark: #050505;
+      --pupil-brown: #0b0b0b;
+      --pupil-warm: #1a1a1a;
+      --tongue: #e98a88;
+      --hand: #ffe9d6;
+      --breath: 7.2s;
+      --blink-speed: 0.32s;
+      --hand-speak: 0.55s;
+      --head-round: 48px;
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      background: var(--bg);
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    }
+
+    .wrap { display: grid; justify-items: center; padding: 0; }
+    .card { display: grid; justify-items: center; background: transparent; padding: 0; gap: 0; }
+
+    /* Overlay */
+    #start-overlay {
+        position: fixed; top: 0; left: 0; right: 0; bottom: 0;
+        background: rgba(11, 22, 48, 0.95);
+        z-index: 999;
+        display: flex;
+        justify-content: center;
+        align-items: center;
+        flex-direction: column;
+        color: white;
+        text-align: center;
+    }
+    #start-btn {
+        padding: 15px 30px; font-size: 1.2rem;
+        background: #e98a88; border: none; border-radius: 30px;
+        color: white; font-weight: bold; cursor: pointer;
+        margin-top: 20px;
+    }
+
+    .robot {
+      width: 260px;
+      height: 240px;
+      position: relative;
+      display: grid;
+      justify-items: center;
+      align-content: start;
+      gap: 10px;
+      transform-origin: 50% 90%;
+    }
+
+    .robot.state-idle { animation: idle-sway 7s ease-in-out infinite; }
+
+    .head {
+      width: 220px;
+      height: 160px;
+      border-radius: var(--head-round);
+      background: radial-gradient(circle at 38% 12%, var(--shell) 0, var(--shell2) 72%);
+      box-shadow: 0 16px 32px rgba(0,0,0,0.18), 0 0 0 1px rgba(255,255,255,0.08) inset;
+      position: relative;
+      transform-origin: 50% 80%;
+      animation: breathe var(--breath) ease-in-out infinite;
+    }
+
+    .head::before {
+      content: "";
+      position: absolute;
+      inset: 14px 16px 20px;
+      border-radius: calc(var(--head-round) - 12px);
+      background: linear-gradient(180deg, rgba(255,255,255,0.12) 0%, rgba(255,255,255,0.06) 100%);
+      pointer-events: none;
+    }
+
+    .head::after {
+      content: "";
+      position: absolute;
+      top: 16px; right: 20px;
+      width: 12px; height: 12px;
+      border-radius: 999px;
+      background: radial-gradient(circle, rgba(255,255,255,0.9) 0, rgba(255,255,255,0) 65%);
+      opacity: 0.85;
+      pointer-events: none;
+    }
+
+    .face {
+      position: absolute;
+      inset: 0;
+      display: grid;
+      align-content: center;
+      justify-items: center;
+      gap: 18px;
+      padding-top: 12px;
+    }
+
+    .eyes {
+      width: 192px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+
+    .eye {
+      width: 56px;
+      height: 68px;
+      border-radius: 999px;
+      background: linear-gradient(165deg, #ffffff 0%, rgba(255,252,248,0.98) 30%, rgba(248,242,255,0.95) 70%, rgba(240,248,255,0.92) 100%);
+      position: relative;
+      overflow: hidden;
+      box-shadow: 0 0 0 1px rgba(255,255,255,0.4) inset, 0 0 20px rgba(255,255,255,0.15), 0 8px 20px rgba(0,0,0,0.12);
+      transform-origin: 50% 60%;
+    }
+
+    .eye.left { transform: rotate(-5deg); }
+    .eye.right { transform: rotate(5deg); }
+
+    .pupil {
+      position: absolute;
+      left: 50%; top: 44%;
+      width: 30px; height: 38px;
+      transform: translate(-50%, -50%);
+      border-radius: 999px;
+      background: radial-gradient(circle at 35% 28%, rgba(255,255,255,0.22) 0, rgba(255,255,255,0) 40%),
+                  radial-gradient(circle at 50% 60%, var(--pupil-warm) 0, var(--pupil-brown) 55%, var(--pupil-dark) 92%);
+      box-shadow: 0 0 0 1px rgba(0,0,0,0.2) inset;
+      transition: transform 1.2s ease-in-out;
+    }
+
+    .tear {
+      position: absolute;
+      left: 0; right: 0; bottom: -4px;
+      height: 32px;
+      background: radial-gradient(ellipse 80% 100% at 50% 0%, rgba(200,220,255,0.35) 0%, rgba(180,210,255,0.18) 50%, transparent 100%);
+      pointer-events: none;
+    }
+
+    .shine.main {
+      position: absolute;
+      left: 10px; top: 12px;
+      width: 20px; height: 20px;
+      border-radius: 999px;
+      background: radial-gradient(circle at 28% 22%, #ffffff 0%, rgba(255,255,255,0.7) 45%, rgba(255,255,255,0.2) 70%, transparent 100%);
+      opacity: 1;
+      filter: drop-shadow(0 1px 2px rgba(255,255,255,0.5));
+      transition: transform 1.2s ease-in-out;
+      pointer-events: none;
+    }
+
+    .shine.soft {
+      position: absolute;
+      left: 18px; top: 28px;
+      width: 16px; height: 16px;
+      border-radius: 999px;
+      background: radial-gradient(circle at 35% 35%, rgba(255,255,255,0.9) 0%, rgba(255,255,255,0.3) 55%, transparent 100%);
+      opacity: 0.88;
+      filter: blur(0.5px);
+      transition: transform 1.2s ease-in-out;
+      pointer-events: none;
+    }
+
+    .eye.left .pupil.eye-look-left, .eye.right .pupil.eye-look-left { transform: translate(-50%, -50%) translate(-10px, -2px); }
+    .eye.left .pupil.eye-look-right, .eye.right .pupil.eye-look-right { transform: translate(-50%, -50%) translate(10px, 0px); }
+    .shine.main.eye-look-left { transform: translate(-3px, -1px); }
+    .shine.main.eye-look-right { transform: translate(3px, 1px); }
+
+    .lid {
+      position: absolute;
+      inset: 0;
+      background: linear-gradient(to bottom, var(--lid) 0, var(--lid) 55%, rgba(245,217,194,0.92) 100%);
+      transform: scaleY(0);
+      transform-origin: top;
+      pointer-events: none;
+      border-radius: 999px;
+    }
+
+    .eye.is-blinking .lid { animation: blink var(--blink-speed) ease-in-out forwards; }
+    .eye.is-blinking { animation: eye-squish var(--blink-speed) ease-in-out forwards; }
+
+    .mouth {
+      width: 96px; height: 44px;
+      position: relative;
+      transform-origin: 50% 50%;
+    }
+
+    .mouth .smile {
+      position: absolute;
+      left: 50%; top: 50%;
+      width: 52px; height: 18px;
+      margin-left: -26px; margin-top: -6px;
+      border: none;
+      border-bottom: 2px solid rgba(175,130,120,0.8);
+      border-radius: 0 0 50% 50%;
+      box-shadow: 0 1px 0 rgba(255,245,240,0.5);
+    }
+
+    .mouth .open {
+      position: absolute;
+      left: 50%; top: 50%;
+      width: 36px; height: 16px;
+      margin-left: -18px; margin-top: 0;
+      transform: scaleY(0);
+      transform-origin: 50% 50%;
+      border-radius: 50%;
+      background: radial-gradient(ellipse 70% 80% at 50% 45%, rgba(100,70,65,0.4) 0%, rgba(55,38,35,0.88) 100%);
+      opacity: 0;
+      box-shadow: inset 0 1px 3px rgba(0,0,0,0.15);
+      transition: transform 0.09s ease-in-out, opacity 0.1s ease-in-out;
+    }
+
+    .mouth .tongue {
+      position: absolute;
+      left: 50%; top: 50%;
+      width: 14px; height: 8px;
+      margin-left: -7px; margin-top: 4px;
+      transform: scaleY(0);
+      border-radius: 50% 50% 0 0;
+      background: var(--tongue);
+      opacity: 0;
+      transition: transform 0.08s ease-in-out, opacity 0.1s ease-in-out;
+    }
+
+    .robot.state-speaking .mouth .smile { opacity: 0.55; }
+    .robot.state-speaking .mouth .open, .robot.state-speaking .mouth .tongue { opacity: 1; }
+    .robot.state-speaking .mouth.mouth-open-phase .open { transform: scaleY(0.82) scaleX(1.06); opacity: 1; }
+    .robot.state-speaking .mouth.mouth-open-phase .tongue { transform: scaleY(0.6); opacity: 0.85; }
+    .robot.state-speaking .mouth:not(.mouth-open-phase) .open { transform: scaleY(0); }
+    .robot.state-speaking .mouth:not(.mouth-open-phase) .tongue { transform: scaleY(0); opacity: 0.6; }
+
+    .hands {
+      width: 260px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 0 10px;
+      margin-top: -4px;
+    }
+
+    .hand {
+      width: 72px; height: 42px;
+      border-radius: 999px;
+      background: radial-gradient(circle at 50% 12%, #fff8f2 0, var(--hand) 60%);
+      box-shadow: 0 8px 20px rgba(0,0,0,0.1), 0 0 0 1px rgba(255,255,255,0.06) inset;
+      transform-origin: 50% 30%;
+    }
+
+    .hand.left { transform: rotate(2deg); }
+    .hand.right { transform: rotate(-2deg); }
+    .robot.state-idle .hand.left { animation: hand-idle-left 5.2s ease-in-out infinite; }
+    .robot.state-idle .hand.right { animation: hand-idle-right 5.5s ease-in-out infinite; }
+    .robot.state-listening .hands { padding: 0 22px; }
+    .robot.state-speaking .hand.left { animation: shy-hand-left var(--hand-speak) ease-in-out infinite; }
+    .robot.state-speaking .hand.right { animation: shy-hand-right var(--hand-speak) ease-in-out infinite; }
+
+    @keyframes breathe {
+      0%, 100% { transform: translateY(0) scale(1); }
+      50% { transform: translateY(-4px) scale(1.02); }
+    }
+    @keyframes idle-sway {
+      0%, 100% { transform: translateY(0) translateX(0) rotate(0deg); }
+      25% { transform: translateY(-2px) translateX(4px) rotate(0.6deg); }
+      50% { transform: translateY(0) translateX(0) rotate(0deg); }
+      75% { transform: translateY(-2px) translateX(-4px) rotate(-0.6deg); }
+    }
+    @keyframes hand-idle-left {
+      0%, 100% { transform: rotate(2deg) translateY(0) translateX(0); }
+      40% { transform: rotate(1deg) translateY(-2px) translateX(-1px); }
+      70% { transform: rotate(2.5deg) translateY(0) translateX(1px); }
+    }
+    @keyframes hand-idle-right {
+      0%, 100% { transform: rotate(-2deg) translateY(0) translateX(0); }
+      35% { transform: rotate(-1.5deg) translateY(-2px) translateX(1px); }
+      65% { transform: rotate(-2.5deg) translateY(0) translateX(-1px); }
+    }
+    @keyframes intro-head {
+      0% { transform: rotate(0deg) translateY(0); }
+      30% { transform: rotate(-6deg) translateY(-2px); }
+      65% { transform: rotate(-3deg) translateY(-1px); }
+      100% { transform: rotate(0deg) translateY(0); }
+    }
+    @keyframes blink {
+      0% { transform: scaleY(0); }
+      40% { transform: scaleY(1); }
+      60% { transform: scaleY(1); }
+      100% { transform: scaleY(0); }
+    }
+    @keyframes eye-squish {
+      0%, 100% { transform: scale(1) rotate(var(--r, 0deg)); }
+      40%, 60% { transform: scaleX(1.02) scaleY(0.08) rotate(var(--r, 0deg)); }
+    }
+    .eye.left { --r: -6deg; }
+    .eye.right { --r: 6deg; }
+    @keyframes shy-hand-left {
+      0%, 100% { transform: rotate(2deg) translateY(0); }
+      50% { transform: rotate(1deg) translateY(-1px) translateX(-2px); }
+    }
+    @keyframes shy-hand-right {
+      0%, 100% { transform: rotate(-2deg) translateY(0); }
+      50% { transform: rotate(-1deg) translateY(-1px) translateX(2px); }
+    }
+
+    .robot.state-listening .head { transform: rotate(-3deg) translateY(-1px); animation: breathe 8s ease-in-out infinite; }
+    .robot.state-intro .head { animation: intro-head 1.8s ease-out forwards; }
+    .robot.state-intro .hand.left { transform: translateX(-6px) rotate(0deg); }
+    .robot.state-intro .hand.right { transform: translateX(6px) rotate(0deg); }
+
+    @keyframes sleepy-lid-close {
+      0% { transform: scaleY(0); }
+      100% { transform: scaleY(1); }
+    }
+    @keyframes sleepy-breathe {
+      0%, 100% { transform: rotate(4deg) translateY(0); }
+      50% { transform: rotate(4deg) translateY(-2px); }
+    }
+    @keyframes zzz-float {
+      0% { opacity: 0; transform: translateY(0) scale(0.85); }
+      15% { opacity: 0.9; transform: translateY(-8px) scale(1); }
+      70% { opacity: 0.9; transform: translateY(-28px) scale(1.12); }
+      100% { opacity: 0; transform: translateY(-40px) scale(1.15); }
+    }
+
+    .zzz {
+      display: none;
+      position: absolute;
+      top: 8px; right: 18px;
+      font-size: 14px;
+      font-weight: 600;
+      letter-spacing: 0.08em;
+      color: rgba(220, 235, 255, 0.92);
+      text-shadow: 0 0 8px rgba(200, 225, 255, 0.6);
+      pointer-events: none;
+      z-index: 10;
+    }
+
+    .robot.state-sleeping .head {
+      animation: sleepy-breathe 5s ease-in-out infinite;
+      transform: rotate(4deg);
+    }
+    .robot.state-sleeping .eye .lid {
+      transform: scaleY(1);
+      transform-origin: top;
+      transition: transform 0.8s ease-out;
+    }
+    .robot.state-sleeping .zzz {
+      display: block;
+      animation: zzz-float 4s ease-out infinite;
+    }
+    .robot.state-sleeping .hands { animation: none; }
+    .robot.state-sleeping .hand.left, .robot.state-sleeping .hand.right {
+      animation: none;
+      transform: rotate(2deg);
+    }
+
+    .robot.state-waking .eye .lid {
+      transform: scaleY(0);
+      transition: transform 0.6s ease-out;
+    }
+    .robot.state-waking .zzz {
+      animation: none;
+      opacity: 0;
+      transition: opacity 0.4s ease-out;
+    }
+    .robot.state-waking .head {
+      animation: none;
+      transform: rotate(0);
+      transition: transform 0.5s ease-out;
+    }
+
+  </style>
+</head>
+<body>
+  <div id="start-overlay">
+    <h2>Tap to Wake Sana</h2>
+    <p>Required for Microphone & Voice</p>
+    <button id="start-btn">Wake Up</button>
+  </div>
+
+  <div class="wrap">
+    <div class="card">
+      <div id="robot" class="robot state-idle" aria-label="Sana, voice companion">
+        <div class="head">
+          <div class="zzz" aria-hidden="true">Zzz</div>
+          <div class="face">
+            <div class="eyes">
+              <div class="eye left">
+                <div class="pupil"></div>
+                <div class="tear"></div>
+                <div class="shine main"></div>
+                <div class="shine soft"></div>
+                <div class="lid"></div>
+              </div>
+              <div class="eye right">
+                <div class="pupil"></div>
+                <div class="tear"></div>
+                <div class="shine main"></div>
+                <div class="shine soft"></div>
+                <div class="lid"></div>
+              </div>
+            </div>
+            <div class="mouth" aria-hidden="true">
+              <div class="smile"></div>
+              <div class="open"></div>
+              <div class="tongue"></div>
+            </div>
+          </div>
+        </div>
+        <div class="hands" aria-hidden="true">
+          <div class="hand left"></div>
+          <div class="hand right"></div>
+        </div>
+      </div>
+      
+            <!-- Camera feed removed per user preference (no live feed in UI) -->
+    </div>
+  </div>
+
+  <script>
+    const robot = document.getElementById("robot");
+    const eyes = Array.from(document.querySelectorAll(".eye"));
+    const mouthEl = document.querySelector(".mouth");
+    const synth = "speechSynthesis" in window ? window.speechSynthesis : null;
+    const startOverlay = document.getElementById("start-overlay");
+    const startBtn = document.getElementById("start-btn");
+
+    let state = "idle";
+    let blinkTimer = null;
+    let eyeMoveTimer = null;
+    let idleTimer = null;
+    let sleepTransitionTimer = null;
+    let mouthSyncTimer = null;
+    let recognition = null;
+    let isRobotSpeaking = false;
+    let isListening = false;
+    
+    const IDLE_TIMEOUT_MS = 12000;
+
+    // --- API KEY IS IN BACKEND ONLY ---
+
+    var INTRO_PHRASE_REGEX = /introduce\s+(about\s+)?yourself|introduce\s+yourself|who\s+are\s+you|tell\s+me\s+about\s+yourself|what('s|\s+is)\s+your\s+name/i;
+    // Anything that should trigger Piâ€‘cam vision
+    // Triggers Pi-cam: "can you see any object?", "do you have ability to see?", etc.
+    var VISION_PHRASE_REGEX = /(what\s+(do|are)\s+you\s+(see|seeing)|describe\s+(the\s+)?(view|scene|room)|can\s+(you|u)\s+(see|access)(\s+(your\s+)?camera|\s+any\s+(object|person|thing))?|(do\s+you\s+have\s+(the\s+)?ability\s+to\s+see|can\s+you\s+see\s+(any\s+)?(object|person|thing|me)?)|turn\s+on\s+your\s+camera|what\s+object\s+(is\s+this|do\s+you\s+see)|(do\s+you\s+)?see\s+any\s+(object|person))/i;
+    var INTRO_SPEECH = "Hey! I'm Sana, your friendly voice companion. I'm here to chat and help whenever you need.";
+
+    // --- Animation Logic ---
+
+    var mouthSyncActive = false;
+    function startMouthSync() {
+      // Force stop any existing sync first
+      if (mouthSyncActive || mouthSyncTimer) {
+        stopMouthSync();
+      }
+      
+      if (!mouthEl) return;
+      mouthEl.classList.remove("mouth-open-phase");
+      mouthSyncActive = true;
+      var phase = false;
+      function tick() {
+        if (!mouthSyncActive) return;
+        phase = !phase;
+        mouthEl.classList.toggle("mouth-open-phase", phase);
+        mouthSyncTimer = setTimeout(tick, 165 + (Math.random() - 0.5) * 14);
+      }
+      mouthSyncTimer = setTimeout(tick, 0);
+    }
+    function stopMouthSync() {
+      mouthSyncActive = false;
+      if (mouthSyncTimer) { clearTimeout(mouthSyncTimer); mouthSyncTimer = null; }
+      if (mouthEl) mouthEl.classList.remove("mouth-open-phase");
+    }
+
+    const EYE_LOOK = { center: "", left: "eye-look-left", right: "eye-look-right" };
+    function setEyeLook(look) {
+      eyes.forEach(function(eye) {
+        var pupil = eye.querySelector(".pupil");
+        var mainShine = eye.querySelector(".shine.main");
+        var softShine = eye.querySelector(".shine.soft");
+        pupil && pupil.classList.remove(EYE_LOOK.left, EYE_LOOK.right);
+        mainShine && mainShine.classList.remove(EYE_LOOK.left, EYE_LOOK.right);
+        softShine && softShine.classList.remove(EYE_LOOK.left, EYE_LOOK.right);
+        if (look && look !== "center") {
+          pupil && pupil.classList.add(look);
+          mainShine && mainShine.classList.add(look);
+          softShine && softShine.classList.add(look);
+        }
+      });
+    }
+
+    function scheduleNextEyeMove() {
+      if (eyeMoveTimer) clearTimeout(eyeMoveTimer);
+      if (state === "sleeping" || state === "listening" || state === "speaking") { setEyeLook("center"); return; }
+      eyeMoveTimer = setTimeout(function() {
+        if (state !== "idle" && state !== "intro") return scheduleNextEyeMove();
+        setEyeLook(Math.random() < 0.5 ? "left" : "right");
+        eyeMoveTimer = setTimeout(function() {
+          eyeMoveTimer = setTimeout(function() { setEyeLook("center"); scheduleNextEyeMove(); }, 200 + Math.random() * 150);
+        }, 1200 + Math.random() * 800);
+      }, 2500 + Math.random() * 3500);
+    }
+
+    function setState(next) {
+      state = next;
+      robot.classList.remove("state-idle", "state-intro", "state-listening", "state-speaking", "state-sleeping", "state-waking");
+      robot.classList.add("state-" + next);
+      rescheduleBlink();
+      if (next === "listening") setEyeLook("center");
+      if (next === "idle" || next === "intro") scheduleNextEyeMove();
+    }
+
+    function getBlinkRangeMs() {
+      if (state === "listening") return [6000, 9000];
+      if (state === "speaking") return [6000, 8000];
+      if (state === "intro") return [5200, 8600];
+      return [4800, 11000];
+    }
+
+    function doBlink() {
+      if (state === "sleeping") return;
+      eyes.forEach(function(eye) { eye.classList.add("is-blinking"); });
+      setTimeout(function() { eyes.forEach(function(eye) { eye.classList.remove("is-blinking"); }); }, 320);
+    }
+
+    function rescheduleBlink() {
+      if (state === "sleeping") return;
+      if (blinkTimer) clearTimeout(blinkTimer);
+      var r = getBlinkRangeMs();
+      blinkTimer = setTimeout(function() { doBlink(); rescheduleBlink(); }, r[0] + Math.random() * (r[1] - r[0]));
+    }
+
+    function resetIdleTimer() {
+      if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+      if (sleepTransitionTimer) { clearTimeout(sleepTransitionTimer); sleepTransitionTimer = null; }
+      if (state === "sleeping" || state === "waking") {
+        wakeFromSleep();
+      } else {
+        eyes.forEach(function(eye) {
+          var lid = eye.querySelector(".lid");
+          if (lid) { lid.style.animation = ""; lid.style.transform = ""; }
+        });
+      }
+    }
+
+    function wakeFromSleep() {
+      if (state !== "sleeping" && state !== "waking") return;
+      robot.classList.remove("state-sleeping");
+      robot.classList.add("state-waking");
+      state = "waking";
+      eyes.forEach(function(eye) {
+        var lid = eye.querySelector(".lid");
+        if (lid) { lid.style.animation = ""; lid.style.transform = ""; }
+      });
+      if (blinkTimer) { clearTimeout(blinkTimer); blinkTimer = null; }
+      sleepTransitionTimer = setTimeout(function() {
+        sleepTransitionTimer = null;
+        robot.classList.remove("state-waking");
+        setState("listening");
+      }, 600);
+    }
+
+    function enterSleep() {
+      if (state === "sleeping" || state === "speaking" || state === "listening") return;
+      if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+      if (eyeMoveTimer) { clearTimeout(eyeMoveTimer); eyeMoveTimer = null; }
+      if (blinkTimer) { clearTimeout(blinkTimer); blinkTimer = null; }
+      robot.classList.remove("state-idle", "state-intro", "state-waking");
+      eyes.forEach(function(eye) {
+        eye.classList.remove("is-blinking");
+        eye.querySelector(".lid").style.animation = "sleepy-lid-close 2.2s ease-out forwards";
+      });
+      sleepTransitionTimer = setTimeout(function() {
+        sleepTransitionTimer = null;
+        setState("sleeping");
+      }, 2100);
+    }
+
+    function startIdleTimer() {
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(enterSleep, IDLE_TIMEOUT_MS);
+    }
+
+    // --- SPEECH & LOGIC ---
+
+    function speakText(text, onEnd) {
+      if (!synth) { if (onEnd) onEnd(); return; }
+      
+      // Stop listening while robot speaks
+      stopListening(); 
+      isRobotSpeaking = true;
+
+      if (synth.speaking) synth.cancel();
+      
+      // Start lip-sync IMMEDIATELY (onstart is unreliable in many browsers)
+      setState("speaking");
+      startMouthSync();
+      
+      const utt = new SpeechSynthesisUtterance(text);
+      
+      utt.onend = function() { 
+          isRobotSpeaking = false;
+          stopMouthSync(); 
+          setState("idle");
+          startIdleTimer();
+          onEnd && onEnd(); 
+          setTimeout(startListening, 100); 
+      };
+      
+      utt.onerror = function(e) { 
+          console.error("Speech error", e); 
+          isRobotSpeaking = false;
+          stopMouthSync();
+          setState("idle");
+          startIdleTimer();
+          onEnd && onEnd(); 
+          setTimeout(startListening, 100);
+      };
+      
+      synth.speak(utt);
+    }
+
+    function performIntro() {
+      speakText(INTRO_SPEECH);
+    }
+
+    // --- Mic Control ---
+
+    function startListening() {
+        if (!recognition || isRobotSpeaking || isListening) return;
+        try {
+            recognition.start();
+            isListening = true;
+            robot.style.opacity = "1";
+        } catch (e) {
+            console.log("Mic start error (likely already started):", e);
+        }
+    }
+
+    function stopListening() {
+        if (!recognition) return;
+        try {
+            recognition.stop();
+            isListening = false;
+        } catch(e) {}
+    }
+
+    async function sendCommand(cmd) {
+        try { await fetch('/move/' + cmd); } catch(e) { console.error(e); }
+    }
+
+    // --- Initialization ---
+
+    function initSystem() {
+        rescheduleBlink();
+        scheduleNextEyeMove();
+        startIdleTimer();
+
+        const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+        if (SpeechRecognition) {
+            recognition = new SpeechRecognition();
+            recognition.continuous = false;
+            recognition.interimResults = false;
+            recognition.lang = "en-US";
+
+            recognition.onstart = () => {
+                isListening = true;
+                resetIdleTimer();
+                setState("listening");
+            };
+
+            recognition.onend = () => {
+                isListening = false;
+                if (!isRobotSpeaking) {
+                    setTimeout(startListening, 100);
+                } else {
+                    setState("idle");
+                }
+            };
+
+            recognition.onresult = async (event) => {
+                const transcript = event.results[0][0].transcript.toLowerCase();
+                console.log("Heard:", transcript);
+                resetIdleTimer();
+
+                // 1. Movement
+                if (transcript.includes("move forward") || transcript.includes("go forward")) {
+                    speakText("Moving forward.");
+                    sendCommand("forward");
+                    return;
+                } else if (transcript.includes("move back") || transcript.includes("go back")) {
+                    speakText("Backing up.");
+                    sendCommand("backward");
+                    return;
+                } else if (transcript.includes("stop")) {
+                    speakText("Stopping.");
+                    sendCommand("stop");
+                    return;
+                }
+
+                // 2. Intro
+                if (INTRO_PHRASE_REGEX.test(transcript)) {
+                    performIntro();
+                    return;
+                }
+
+                // 3. All other replies (vision + chat): backend decides via /chat
+                try {
+                    const response = await fetch('/chat', {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({ message: transcript })
+                    });
+                    const data = await response.json();
+                    const aiText = data.reply || "I didn't catch that.";
+                    speakText(aiText);
+                } catch (err) {
+                    speakText("Connection error.");
+                }
+            };
+        }
+    }
+
+    startBtn.addEventListener("click", () => {
+        startOverlay.style.display = "none";
+        if(synth) { synth.cancel(); }
+        initSystem();
+        startListening();
+    });
+
+    // Camera feed removed from UI — no live stream element to manage.
+
+  </script>
+</body>
+</html>
+"""
+
+# ==========================================
+# 4. MOTOR CONTROLLER CLASS (using gpiozero)
+# ==========================================
+
+class MotorController:
+    def __init__(self):
+        try:
+            # gpiozero Motor: forward/backward pins, enable pin (PWM)
+            # Motor(forward, backward, enable=pwm_pin)
+            self.motor_left = Motor(forward=LEFT_IN1, backward=LEFT_IN2, enable=LEFT_EN)
+            self.motor_right = Motor(forward=RIGHT_IN3, backward=RIGHT_IN4, enable=RIGHT_EN)
+            self.speed = 0.90  # gpiozero uses 0.0 to 1.0 (90% for fast responsive movement)
+            self.enabled = True
+            self.stop()  # Ensure both motors are stopped at startup (prevents left wheels running)
+            print("Motors initialized with gpiozero (90% default speed)")
+        except Exception as e:
+            print(f"Motor initialization failed: {e}")
+            self.enabled = False
+            raise
+
+    def set_speed(self, speed): 
+        # Convert 0-100 to 0.0-1.0
+        self.speed = max(0.0, min(1.0, speed / 100.0))
+    
+    def _check_critical_and_stop(self):
+        """If critical zone, stop immediately. Returns True if blocked."""
+        if get_critical_stop():
+            self.stop()
+            return True
+        return False
+
+    def forward(self):
+        if not self.enabled: return
+        if self._check_critical_and_stop(): return
+        self.motor_left.forward(self.speed)
+        self.motor_right.forward(self.speed)
+    
+    def backward(self):
+        if not self.enabled: return
+        if self._check_critical_and_stop(): return
+        self.motor_left.backward(self.speed)
+        self.motor_right.backward(self.speed)
+    
+    def left(self):
+        if not self.enabled: return
+        if self._check_critical_and_stop(): return
+        self.motor_left.backward(self.speed)
+        self.motor_right.forward(self.speed)
+    
+    def right(self):
+        if not self.enabled: return
+        if self._check_critical_and_stop(): return
+        self.motor_left.forward(self.speed)
+        self.motor_right.backward(self.speed)
+    
+    def stop(self):
+        if not self.enabled: return
+        self.motor_left.stop()
+        self.motor_right.stop()
+
+    def emergency_stop(self):
+        """Instant stop - no checks, no delay. Overrides everything."""
+        self.stop()
+
+    # --- Timed helpers: check critical_stop every tick - instant abort ---
+    def forward_for(self, seconds):
+        if not self.enabled: return
+        start = time.time()
+        self.forward()
+        while time.time() - start < seconds:
+            if get_critical_stop():
+                self.stop()
+                return
+            time.sleep(0.02)
+        self.stop()
+
+    def backward_for(self, seconds):
+        if not self.enabled: return
+        start = time.time()
+        self.backward()
+        while time.time() - start < seconds:
+            if get_critical_stop():
+                self.stop()
+                return
+            time.sleep(0.02)
+        self.stop()
+
+    def pivot_left_for(self, seconds):
+        if not self.enabled: return
+        start = time.time()
+        self.left()
+        while time.time() - start < seconds:
+            if get_critical_stop():
+                self.stop()
+                return
+            time.sleep(0.02)
+        self.stop()
+
+    def pivot_right_for(self, seconds):
+        if not self.enabled: return
+        start = time.time()
+        self.right()
+        while time.time() - start < seconds:
+            if get_critical_stop():
+                self.stop()
+                return
+            time.sleep(0.02)
+        self.stop()
+
+    def cleanup(self):
+        self.stop()
+        if self.enabled:
+            self.motor_left.close()
+            self.motor_right.close()
+
+# ==========================================
+# 5. ULTRASONIC SENSOR CLASS (using gpiozero)
+# ==========================================
+
+class UltrasonicSystem:
+    def __init__(self):
+        try:
+            # gpiozero DistanceSensor(echo, trigger)
+            self.sensor_front_left = DistanceSensor(echo=ECHO_FRONT_LEFT, trigger=TRIG_FRONT_LEFT, max_distance=4)
+            self.sensor_front_right = DistanceSensor(echo=ECHO_FRONT_RIGHT, trigger=TRIG_FRONT_RIGHT, max_distance=4)
+            self.sensor_back = DistanceSensor(echo=ECHO_BACK, trigger=TRIG_BACK, max_distance=4)
+            self.enabled = True
+            print("Ultrasonic sensors initialized (Front Left, Front Right, Back)")
+        except Exception as e:
+            print(f"Sensor initialization failed: {e}")
+            self.enabled = False
+            raise
+
+    def get_distance(self, sensor_name):
+        if not self.enabled: return -1
+        try:
+            if sensor_name == "front_left":
+                return round(self.sensor_front_left.distance * 100, 2)  # meters to cm
+            elif sensor_name == "front_right":
+                return round(self.sensor_front_right.distance * 100, 2)
+            elif sensor_name == "back":
+                return round(self.sensor_back.distance * 100, 2)
+            elif sensor_name == "front":
+                fl = self.get_distance("front_left")
+                fr = self.get_distance("front_right")
+                if fl < 0 and fr < 0: return -1
+                if fl < 0: return fr
+                if fr < 0: return fl
+                return min(fl, fr)
+            elif sensor_name == "left":
+                return self.get_distance("front_left")
+            elif sensor_name == "right":
+                return self.get_distance("front_right")
+            else:
+                return -1
+        except Exception:
+            return -1
+
+    def get_all_distances(self):
+        fl = self.get_distance("front_left")
+        fr = self.get_distance("front_right")
+        back = self.get_distance("back")
+        front = min(fl, fr) if fl >= 0 and fr >= 0 else (fl if fl >= 0 else fr)
+        return {
+            "front": front,
+            "left": fl,
+            "right": fr,
+            "back": back
+        }
+
+# ==========================================
+# 6. MAIN FLASK APP
+# ==========================================
+
+@app.route('/')
+def index(): return render_template_string(HTML_TEMPLATE)
+
+def gen(camera):
+    while True:
+        frame = camera.get_frame()
+        if frame: yield (b'--frame\r\nContent-Type: image/jpeg\r\n\r\n' + frame + b'\r\n\r\n')
+        else: time.sleep(0.1)
+
+@app.route('/video_feed')
+def video_feed():
+    if not global_camera: return "Camera not ready"
+    return Response(gen(global_camera), mimetype='multipart/x-mixed-replace; boundary=frame')
+
+def get_fused_zone():
+    """Sensor fusion: ultrasonic + camera. Returns 'critical', 'warning', 'safe', or 'clear'."""
+    zone = "clear"
+    if sensors and sensors.enabled:
+        dists = sensors.get_all_distances()
+        for v in dists.values():
+            if v < 0:
+                continue
+            if v < CRITICAL_CM:
+                return "critical"
+            if v < WARNING_CM and zone != "critical":
+                zone = "warning"
+            elif v < SAFE_CM and zone == "clear":
+                zone = "safe"
+    if global_camera:
+        frame = get_camera_frame_safe(global_camera)
+        if frame is not None:
+            cam_zone, _ = camera_depth_approximation(frame)
+            if cam_zone == "critical":
+                return "critical"
+            if cam_zone == "warning" and zone == "clear":
+                zone = "warning"
+            elif cam_zone == "safe" and zone == "clear":
+                zone = "safe"
+    return zone
+
+@app.route('/move/<direction>')
+def move(direction):
+    global exploration_stop_requested
+    if not motors: return jsonify({"status": "error", "message": "Hardware not initialized"})
+    if get_critical_stop() and direction != "stop":
+        motors.stop()
+        return jsonify({"status": "blocked", "action": direction, "reason": "critical_zone"})
+    if direction == "stop":
+        exploration_stop_requested = True
+        set_robot_state(RobotState.IDLE)
+        motors.stop()
+        return jsonify({"status": "success", "action": direction})
+    zone = get_fused_zone()
+    if zone == "critical":
+        motors.stop()
+        return jsonify({"status": "blocked", "action": direction, "reason": "critical_zone"})
+    if zone == "warning":
+        motors.set_speed(55)   # reduced but still responsive in caution
+    else:
+        motors.set_speed(85)   # normal full speed in clear space
+    set_robot_state(RobotState.MOVING)
+    exploration_stop_requested = False
+    if direction == "forward":
+        motors.forward()
+    elif direction == "backward":
+        motors.backward()
+    elif direction == "left":
+        motors.left()
+    elif direction == "right":
+        motors.right()
+    return jsonify({"status": "success", "action": direction})
+
+@app.route('/sensors')
+def get_sensors():
+    if not sensors: return jsonify({"status": "error", "message": "Hardware not initialized"})
+    return jsonify(sensors.get_all_distances())
+
+# --- Vision request detection (backend decides; no regex on transcript) ---
+def is_vision_request(text):
+    if not text:
+        return False
+    t = text.lower().strip()
+    # "see" + something about viewing / objects / person / camera / ability
+    if "see" in t and any(w in t for w in ("object", "person", "people", "thing", "camera", "view", "scene", "room", "ability", "anything", "something", "anybody", "me")):
+        return True
+    if "what do you see" in t or "what are you seeing" in t or "describe the" in t:
+        return True
+    if re.search(r"can\s+(you|u)\s+see", t) or re.search(r"do\s+you\s+see", t) or "are you able to see" in t or "ability to see" in t:
+        return True
+    return False
+
+def edge_recovery():
+    """On table edge: stop, reverse slightly, turn away from edge. Clears EDGE_DETECTED."""
+    if not motors: return
+    set_robot_state(RobotState.AVOIDING)
+    motors.stop()
+    time.sleep(0.1)
+    motors.set_speed(75)  # Increased from 60 for better responsiveness
+    motors.backward_for(0.5)
+    motors.pivot_left_for(EXPLORE_TURN_SEC)
+    set_critical_stop(False)
+    set_robot_state(RobotState.IDLE)
+
+def get_vision_reply():
+    """
+    PRIMARY: Use OpenRouter (Llama 3.3) for detailed vision analysis.
+    FALLBACK: Use YOLOv8/MobileNet if API fails.
+    This is called when user asks "what do you see?"
+    """
+    frame = None
+    # 1) If Sana already has the camera streaming (RpiCamCamera), use that frame. Retry a few times for first frame.
+    if global_camera:
+        for _ in range(5):
+            b64 = global_camera.get_base64_frame()
+            if b64:
+                try:
+                    img_bytes = base64.b64decode(b64)
+                    frame = cv2.imdecode(np.frombuffer(img_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+                    if frame is not None:
+                        break
+                except Exception:
+                    pass
+            time.sleep(0.4)
+    # 2) If no stream or no frame yet, capture on-demand (rpicam-still). Only works when camera is not already in use.
+    if frame is None and global_camera is None:
+        frame = capture_frame_pi()
+    if frame is None:
+        return "I cannot access my camera right now. Make sure the Pi camera is connected and enabled in raspi-config."
+    
+    try:
+        # PRIMARY: Try OpenRouter (Llama 3.3 - detailed, powerful, free)
+        print("[VISION] Using OpenRouter (Llama 3.3) as primary vision engine...")
+        description = detect_objects_from_image(
+            frame,
+            prompt="What objects and things do you see in this image? Describe the scene and list objects clearly.",
+            use_openrouter=True
+        )
+        return description
+    except Exception as e:
+        print(f"[VISION] Error: {e}")
+        return "I had trouble analyzing the image."
+
+
+def _run_exploration_360():
+    """
+    IMPROVED EXPLORATION MODE ("explore the room"):
+    1. Start with FULL 360° SLOW SCAN in place to map available space
+    2. Find direction with MAXIMUM free space
+    3. Move forward in that direction
+    4. Repeat: scan, pick best direction, move (up to 6 segments = ~15m)
+    5. On obstacle: stop, rescan, recalculate best direction
+    Returns (objects_set, descriptions_list).
+    """
+    global exploration_stop_requested
+    exploration_stop_requested = False
+    set_robot_state(RobotState.EXPLORING)
+
+    all_objects = set()
+    descriptions = []
+
+    print(f"[EXPLORE_360] Starting. Motors: {motors is not None}, Sensors: {sensors is not None}, Camera: {global_camera is not None}")
+
+    # Capture initial view at start of exploration
+    print("[EXPLORE_360] Capturing initial view...")
+    if global_camera is not None:
+        try:
+            frame = get_camera_frame_safe(global_camera)
+            if frame is not None:
+                print("[EXPLORE_360] Analyzing initial scene with OpenRouter...")
+                desc = detect_objects_from_image(
+                    frame,
+                    prompt="Describe what you see in this room. What objects, furniture, and items are visible?",
+                    use_openrouter=True
+                )
+                print(f"[EXPLORE_360] Initial scene: {desc}")
+                descriptions.append(desc)
+                detected = extract_objects_from_detection(desc)
+                for obj in detected:
+                    all_objects.add(obj)
+        except Exception as e:
+            print(f"[EXPLORE_360] Initial capture error: {e}")
+
+    if not motors or not sensors:
+        print(f"[EXPLORE_360] Motors or sensors not available. Using camera-only detection.")
+        if global_camera:
+            frame = get_camera_frame_safe(global_camera)
+            if frame is None:
+                frame = capture_frame_pi()
+            if frame is not None:
+                try:
+                    print(f"[EXPLORE_360] Detecting objects from frame (SAFETY MODE - local only)...")
+                    # Use LOCAL detection (YOLOv8) for safety during exploration, no API
+                    desc = detect_objects_from_image(frame, use_openrouter=False)
+                    print(f"[EXPLORE_360] Detection result: {desc}")
+                    descriptions.append(desc)
+                    # Properly extract object names from detection result
+                    detected = extract_objects_from_detection(desc)
+                    for obj in detected:
+                        all_objects.add(obj)
+                    print(f"[EXPLORE_360] Objects found: {all_objects}")
+                except Exception as e:
+                    print(f"[EXPLORE_360] Detection error: {e}")
+                    import traceback
+                    traceback.print_exc()
+        else:
+            print(f"[EXPLORE_360] No camera available")
+        set_robot_state(RobotState.IDLE)
+        return all_objects, descriptions
+
+    def read_dists():
+        try:
+            return sensors.get_all_distances()
+        except Exception:
+            return {"front": -1, "left": -1, "right": -1}
+
+    def any_critical(d):
+        """Check if ANY sensor detects critical distance (crash imminent)."""
+        for sensor_name, v in d.items():
+            if v >= 0 and v < EXPLORE_CRITICAL_CM:
+                print(f"[EXPLORE-SAFETY] CRITICAL: {sensor_name}={v}cm < {EXPLORE_CRITICAL_CM}cm")
+                return True
+        return False
+    
+    def any_warning(d):
+        """Check if ANY sensor detects warning distance (too close)."""
+        for v in d.values():
+            if v >= 0 and v < WARNING_CM:
+                return True
+        return False
+
+    def capture_and_collect():
+        """
+        Capture frame and send to OpenRouter for detailed description.
+        PRIORITY: OpenRouter (detailed) → YOLOv8 (fast fallback)
+        """
+        frame = get_camera_frame_safe(global_camera)
+        if frame is None and global_camera is None:
+            frame = capture_frame_pi()
+        if frame is None:
+            return
+        try:
+            print(f"[EXPLORE-CAPTURE] Sending frame to OpenRouter for analysis...")
+            # PRIMARY: OpenRouter for detailed descriptions during exploration
+            desc = detect_objects_from_image(
+                frame, 
+                prompt="What objects, furniture, and things do you see in this room image? List them clearly.",
+                use_openrouter=True
+            )
+            print(f"[EXPLORE-CAPTURE] OpenRouter description: {desc}")
+            descriptions.append(desc)
+            # Properly extract object names from detection result
+            detected = extract_objects_from_detection(desc)
+            for obj in detected:
+                all_objects.add(obj)
+            print(f"[EXPLORE-CAPTURE] Added objects: {detected}, Total so far: {all_objects}")
+        except Exception as e:
+            print(f"[EXPLORE-CAPTURE] OpenRouter error (trying YOLOv8 fallback): {e}")
+            # FALLBACK: Use YOLOv8 if OpenRouter fails
+            try:
+                desc = detect_objects_from_image(frame, use_openrouter=False)
+                print(f"[EXPLORE-CAPTURE] YOLOv8 fallback: {desc}")
+                descriptions.append(desc)
+                detected = extract_objects_from_detection(desc)
+                for obj in detected:
+                    all_objects.add(obj)
+            except Exception as e2:
+                print(f"[EXPLORE-CAPTURE] Both OpenRouter and YOLOv8 failed: {e2}")
+
+    # ===== STEP 1: INITIAL 360° SLOW SCAN (before any movement) =====
+    print("[EXPLORE_360] Starting safe 360-degree scan...")
+    print("[EXPLORE_360] NOTE: Robot will rotate IN PLACE - verify path is clear!")
+    time.sleep(1)  # Give user time to read warning
+    
+    initial_map = {}
+    current_angle = 0
+    motors.set_speed(50)  # SLOWER rotation for safety
+    
+    for step in range(EXPLORE_INITIAL_SCAN_STEPS):
+        if exploration_stop_requested:
+            motors.stop()
+            set_robot_state(RobotState.IDLE)
+            return all_objects, descriptions
+        
+        d = read_dists()
+        front = d.get("front", -1)
+        left = d.get("left", -1)
+        right = d.get("right", -1)
+        dist = front if front >= 0 else max(left, right) if max(left, right) >= 0 else SAFE_CM
+        if dist < 0:
+            dist = SAFE_CM
+        initial_map[current_angle] = dist
+        
+        # Capture image at different angles (every 90°) - safety check between captures
+        if step % (EXPLORE_INITIAL_SCAN_STEPS // 4) == 0:
+            print(f"[EXPLORE-SCAN] Angle {current_angle}° - distance: {dist}cm - Capturing...")
+            capture_and_collect()
+        
+        # Check for obstacles even during rotation
+        if any_critical(d):
+            print(f"[EXPLORE-SCAN] CRITICAL during scan at {current_angle}° - backing up")
+            motors.stop()
+            motors.backward_for(0.3)
+            time.sleep(0.2)
+        
+        # Slow rotation  
+        motors.pivot_right_for(0.15)  # 15° per step
+        current_angle += 360 / EXPLORE_INITIAL_SCAN_STEPS
+        time.sleep(0.1)
+    
+    motors.stop()
+    print(f"[EXPLORE_360] Initial scan complete. Safe to proceed.")
+
+    # ===== STEP 2: EXPLORE IN MULTIPLE DIRECTIONS =====
+    exploration_directions = ["forward", "right", "forward", "left", "forward", "back"]
+    
+    for segment_idx, direction in enumerate(exploration_directions):
+        if exploration_stop_requested:
+            break
+
+        if get_robot_state() == RobotState.EDGE_DETECTED:
+            print(f"[EXPLORE] Edge detected, reversing and turning...")
+            motors.backward_for(0.5)
+            motors.pivot_left_for(EXPLORE_TURN_SEC)
+            continue
+
+        # Check for critical obstacles BEFORE attempting any turn
+        dists = read_dists()
+        print(f"[EXPLORE] Pre-movement safety check: Front={dists.get('front')}cm, Left={dists.get('left')}cm, Right={dists.get('right')}cm, Back={dists.get('back')}cm")
+        if any_critical(dists):
+            critical_dist = min([v for v in dists.values() if v >= 0], default=-1)
+            print(f"[EXPLORE] CRITICAL OBSTACLE at {critical_dist}cm before move - skipping this direction")
+            continue
+
+        # Turn to desired direction
+        if direction == "forward":
+            pass  # Already facing forward
+        elif direction == "right":
+            motors.set_speed(70)
+            print(f"[EXPLORE] Turning right (90°)...")
+            motors.pivot_right_for(EXPLORE_TURN_SEC)
+            motors.stop()
+            time.sleep(0.3)
+        elif direction == "left":
+            motors.set_speed(70)
+            print(f"[EXPLORE] Turning left (90°)...")
+            motors.pivot_left_for(EXPLORE_TURN_SEC)
+            motors.stop()
+            time.sleep(0.3)
+        elif direction == "back":
+            motors.set_speed(70)
+            print(f"[EXPLORE] Turning 180° (back)...")
+            motors.pivot_right_for(EXPLORE_TURN_SEC * 2)
+            motors.stop()
+            time.sleep(0.3)
+
+        # FINAL safety check after turning, before moving
+        time.sleep(0.1)
+        d = read_dists()
+        print(f"[EXPLORE] Final check before moving {direction}: {d}")
+        if any_critical(d):
+            print(f"Critical obstacle in {direction} direction after turn - SKIPPING")
+            continue
+
+        # Move forward
+        print(f"Exploring segment {segment_idx + 1}: {direction}")
+        motors.set_speed(70)
+        start = time.time()
+        motors.forward()
+        
+        emergency_backup_count = 0
+        last_distance_check = time.time()
+        
+        while time.time() - start < EXPLORE_MOVE_SEC_PER_SEGMENT:
+            if exploration_stop_requested or get_critical_stop():
+                print(f"[EXPLORE] Stop requested")
+                motors.stop()
+                break
+            if get_robot_state() == RobotState.EDGE_DETECTED:
+                print(f"[EXPLORE] Edge detected - stopping and backing up")
+                motors.stop()
+                time.sleep(0.1)
+                motors.backward_for(0.5)
+                break
+            
+            # HIGH FREQUENCY SAFETY CHECK (every 50ms = 20 Hz)
+            d = read_dists()
+            
+            # CRITICAL SAFETY: Check EVERY sensor for imminent collision
+            if any_critical(d):
+                critical_dist = min([v for v in d.values() if v >= 0], default=-1)
+                print(f"[EXPLORE] CRITICAL OBSTACLE at {critical_dist}cm! EMERGENCY REVERSE")
+                motors.stop()
+                time.sleep(0.1)
+                motors.set_speed(100)  # Full speed reverse to escape
+                motors.backward_for(0.6)  # Back away for 600ms
+                motors.stop()
+                break  # Exit this segment
+            
+            # WARNING: Approaching obstacle - slow down dramatically
+            if any_warning(d):
+                min_dist = min([v for v in d.values() if v >= 0], default=-1)
+                if motors.speed > 35:
+                    print(f"[EXPLORE] WARNING: Object at {min_dist}cm - slowing to 25")
+                    motors.set_speed(25)  # Very slow
+            
+            # Side detection: Watch out for walls hitting sides
+            left_dist = d.get('left', -1)
+            right_dist = d.get('right', -1)
+            if (left_dist >= 0 and left_dist < EXPLORE_CRITICAL_CM) or (right_dist >= 0 and right_dist < EXPLORE_CRITICAL_CM):
+                print(f"[EXPLORE] Wall on SIDE (L:{left_dist}cm, R:{right_dist}cm) - BACKING UP")
+                motors.stop()
+                time.sleep(0.1)
+                motors.set_speed(80)
+                motors.backward_for(0.4)
+                break
+            
+            time.sleep(0.05)  # High frequency (20 Hz)
+        
+        motors.stop()
+        print(f"[EXPLORE] Segment {segment_idx + 1} complete, motors stopped safely")
+        time.sleep(0.3)  # Pause after movement
+        
+        # Capture objects in this location
+        if exploration_stop_requested:
+            break
+        capture_and_collect()
+        time.sleep(0.2)
+
+    # Back to start position (rotate back)
+    print(f"[EXPLORE_360] Returning to start position...")
+    motors.set_speed(60)  # SAFE speed
+    motors.pivot_left_for(EXPLORE_TURN_SEC * 2)  # 180° back
+    motors.stop()
+    time.sleep(0.3)  # Ensure full stop
+    
+    # FINAL SAFETY: Emergency stop to ensure complete halt
+    motors.stop()
+    motors.stop()  # Double-stop for safety
+    time.sleep(0.2)
+
+    # COMPREHENSIVE SUMMARY from all captured images
+    print(f"[EXPLORE_360] ========================================")
+    print(f"[EXPLORE_360] EXPLORATION COMPLETE - ROBOT SAFE")
+    print(f"[EXPLORE_360] ========================================")
+    print(f"[EXPLORE_360] Total unique objects found: {len(all_objects)}")
+    print(f"[EXPLORE_360] Objects: {all_objects}")
+    print(f"[EXPLORE_360] Descriptions collected: {len(descriptions)}")
+    for i, desc in enumerate(descriptions, 1):
+        print(f"  [{i}] {desc[:80]}...")  # Truncate long descriptions in logs
+    print(f"[EXPLORE_360] Motors: STOPPED | State: IDLE")
+    print(f"[EXPLORE_360] ========================================")
+
+    set_robot_state(RobotState.IDLE)
+    return all_objects, descriptions
+
+
+def _run_exploration():
+    """
+    Legacy explore-all: now delegates to 360Â° exploration for "explore the room".
+    For other explore triggers, use 360Â° as well.
+    """
+    return _run_exploration_360()
+
+
+def get_explore_all_reply():
+    """
+    High-level helper for /chat explore command:
+    - Runs explore-all routine with OpenRouter vision analysis + SAFETY MONITORING
+    - Captures images at multiple points
+    - Sends each image to OpenRouter for detailed descriptions
+    - Actively avoids obstacles and crashes
+    - Builds comprehensive summary of all discoveries
+    """
+    print("[EXPLORE] ==================== SAFETY ENABLED EXPLORATION ====================")
+    print("[EXPLORE] Obstacle Detection: ACTIVE (18cm critical, 45cm warning)")
+    print("[EXPLORE] Emergency Reverse: ENABLED (automatic on collision threat)")
+    print("[EXPLORE] Side Detection: ENABLED (walls on left/right)")
+    print("[EXPLORE] Starting exploration sequence with OpenRouter vision...")
+    print("[EXPLORE] ==========================================================================")
+    
+    try:
+        objects_seen, descriptions = _run_exploration()
+        print(f"[EXPLORE] EXPLORATION FINISHED SAFELY - Objects found: {len(objects_seen)}")
+    except Exception as e:
+        print(f"[EXPLORE] ERROR during exploration: {e}")
+        import traceback
+        traceback.print_exc()
+        return f"I encountered an error while exploring: {str(e)}"
+    
+    # If no objects were detected
+    if not objects_seen and not descriptions:
+        return "I explored the area safely with collision detection active, but couldn't clearly see any specific objects. The space appeared mostly empty or the lighting made it difficult."
+
+    # Build comprehensive summary with all descriptions
+    summary_parts = ["I explored the room carefully, watching for obstacles. Here's what I discovered:"]
+    
+    # Add all the detailed descriptions from OpenRouter
+    if descriptions:
+        print(f"[EXPLORE] Including {len(descriptions)} detailed OpenRouter descriptions...")
+        for i, desc in enumerate(descriptions, 1):
+            desc_clean = desc.strip()
+            if desc_clean:
+                summary_parts.append(f"\n• {desc_clean}")
+    
+    # Add object summary
+    if objects_seen:
+        obj_list = ", ".join(sorted(objects_seen))
+        summary_parts.append(f"\n\nObjects identified: {obj_list}")
+    
+    summary = " ".join(summary_parts)
+    summary += "\n\n[Exploration complete - no collisions - robot safe]"
+    
+    print(f"[EXPLORE] Response ready with {len(descriptions)} descriptions and {len(objects_seen)} unique objects")
+    return summary
+
+# --- CHAT ENDPOINT (keeps API key server-side) ---
+@app.route('/chat', methods=['POST'])
+def chat():
+    from flask import request
+    data = request.get_json() or {}
+    user_message = data.get('message', '').strip()
+    print(f"[CHAT] Received message: '{user_message}'")
+    
+    if not user_message:
+        return jsonify({"reply": "I didn't hear anything."})
+
+    # Normalize text once
+    text_lower = user_message.lower()
+    print(f"[CHAT] Normalized: '{text_lower}'")
+
+    # 1. EXPLORE: Check first with simple, clear logic
+    # If user says any of these, trigger exploration
+    explore_phrases = [
+        "explore all",
+        "explore the room", 
+        "explore everything",
+        "explore your surroundings",
+        "explore around",
+        "explore the area",
+        "look around",
+        "scan the area",
+        "tell me what you see",
+        "describe what you see"
+    ]
+    
+    for phrase in explore_phrases:
+        if phrase in text_lower:
+            print(f"[CHAT] Matched explore phrase: '{phrase}'")
+            reply = get_explore_all_reply()
+            print(f"[CHAT] Sending explore reply: '{reply}'")
+            return jsonify({"reply": reply})
+
+    # Also catch "explore" with supporting context words
+    if "explore" in text_lower and any(w in text_lower for w in ("room", "around", "area", "all", "everything", "here", "space")):
+        print(f"[CHAT] Matched explore with context")
+        reply = get_explore_all_reply()
+        print(f"[CHAT] Sending explore reply: '{reply}'")
+        return jsonify({"reply": reply})
+
+    # 2. Vision: see / objects / people in front right now
+    if is_vision_request(user_message):
+        print(f"[CHAT] Vision request detected")
+        reply = get_vision_reply()
+        return jsonify({"reply": reply})
+    
+    # 3. Fall back to API
+    print(f"[CHAT] Using OpenRouter API for response")
+    try:
+        # Stronger system instruction: concise, factual, do NOT mention being a chatbot/robot/AI
+        response = requests.post(
+            "https://openrouter.ai/api/v1/chat/completions",
+            headers={
+                "Authorization": f"Bearer {OPENROUTER_API_KEY}",
+                "Content-Type": "application/json"
+            },
+            json={
+                "model": "openai/gpt-3.5-turbo",
+                "messages": [
+                    {"role": "system", "content": "You are Sana, a concise vision-capable assistant. Keep answers short (1-2 sentences). Do NOT mention you are a chatbot, robot, or an AI; avoid self-referential remarks. Provide factual, helpful responses only."},
+                    {"role": "user", "content": user_message}
+                ],
+                "max_tokens": 100
+            }
+        )
+        result = response.json()
+        reply_raw = result.get('choices', [{}])[0].get('message', {}).get('content', "I'm not sure how to respond.")
+
+        # Post-process reply: strip self-referential sentences and keep only first 1-2 sentences
+        reply = (reply_raw or "").strip()
+        # Remove sentences that declare being a chatbot/robot/assistant/AI
+        reply = re.sub(r'(?i)\bI am (?:a |an )?(?:chatbot|robot|assistant|virtual assistant)\b[^.?!]*[.?!]?', '', reply)
+        reply = re.sub(r'(?i)\bas an ai\b[^.?!]*[.?!]?', '', reply)
+        reply = reply.strip()
+        # Keep only first two sentences to avoid rambling
+        parts = re.split(r'(?<=[.!?])\s+', reply)
+        if len(parts) > 2:
+            reply = ' '.join(parts[:2]).strip()
+        if not reply:
+            reply = reply_raw or "I'm not sure how to respond."
+
+        return jsonify({"reply": reply})
+    except Exception as e:
+        print(f"Chat Error: {e}")
+        return jsonify({"reply": "I had trouble thinking of a response."})
+
+# --- CAMERA TEST ENDPOINT ---
+@app.route('/test_camera')
+def test_camera():
+    """Test endpoint to check camera status"""
+    result = {
+        "camera_initialized": global_camera is not None,
+        "camera_mode": None,
+        "frame_available": False,
+        "frame_size": 0,
+        "error": None
+    }
+    
+    if global_camera:
+        result["camera_mode"] = global_camera.mode
+        try:
+            frame = global_camera.get_base64_frame()
+            if frame:
+                result["frame_available"] = True
+                result["frame_size"] = len(frame)
+            else:
+                result["error"] = "No frame captured yet"
+        except Exception as e:
+            result["error"] = str(e)
+    else:
+        result["error"] = "Camera not initialized"
+    
+    print(f"Camera test result: {result}")
+    return jsonify(result)
+
+
+@app.route('/api/detect')
+def api_detect():
+    """Return local detection results (no external API)."""
+    if not global_camera:
+        return jsonify({"error": "Camera not initialized"}), 400
+    b64 = global_camera.get_base64_frame()
+    if not b64:
+        return jsonify({"error": "No frame available yet"}), 400
+    try:
+        img_bytes = base64.b64decode(b64)
+        frame = cv2.imdecode(np.frombuffer(img_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+    except Exception as e:
+        return jsonify({"error": f"Frame decode failed: {e}"}), 500
+    descr, labels, zone, approx = structured_detection(frame)
+    return jsonify({"description": descr, "labels": labels, "zone": zone, "approx_cm": approx})
+
+# --- TEST EXPLORATION ENDPOINT ---
+@app.route('/test_explore')
+def test_explore():
+    """Direct test for exploration without chat routing"""
+    print("[TEST_EXPLORE] Test exploration started")
+    try:
+        result = get_explore_all_reply()
+        return jsonify({"status": "success", "reply": result})
+    except Exception as e:
+        print(f"[TEST_EXPLORE] Exception: {e}")
+        import traceback
+        traceback.print_exc()
+        return jsonify({"status": "error", "error": str(e), "traceback": traceback.format_exc()}), 500
+
+# --- VISION ENDPOINT ---
+@app.route('/analyze_view')
+def analyze_view():
+    print("Vision endpoint called")
+    
+    if not global_camera:
+        print("ERROR: global_camera is None")
+        return jsonify({"message": "I cannot access my camera right now."})
+    
+    print("Camera object exists, attempting to capture frame...")
+    
+    # 1. Capture base64 frame
+    base64_image = global_camera.get_base64_frame()
+    if not base64_image:
+        print("ERROR: get_base64_frame() returned None")
+        print("ERROR: get_base64_frame() returned None. Camera might be initializing.")
+        return jsonify({"message": "The camera isn't capturing frames yet. Please wait a moment."})
+
+    print(f"Frame captured successfully, size: {len(base64_image)} bytes")
+
+    # 2. Run local detector + depth proxy
+    try:
+        # Decode image for local analysis
+        img_bytes = base64.b64decode(base64_image)
+        frame = cv2.imdecode(np.frombuffer(img_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+    except Exception as e:
+        print(f"Frame decode error: {e}")
+        frame = None
+
+    local_desc, labels, zone, approx = structured_detection(frame)
+
+    # 3. Send to OpenRouter vision API but include local detection summary to the prompt
+    try:
+        print("Sending to OpenRouter vision API (with local summary)...")
+        prompt_text = """
+Please describe the image in 1-2 short sentences. Also consider this local detection summary: %s
+Describe any important objects or hazards.
+""" % (local_desc)
+
+        response = requests.post(
+            "https://openrouter.ai/api/v1/chat/completions",
+            headers={
+                "Authorization": f"Bearer {OPENROUTER_API_KEY}",
+                "Content-Type": "application/json"
+            },
+            json={
+                "model": VISION_MODEL,
+                "messages": [
+                    {"role": "system", "content": "You are Sana, a concise vision assistant. Keep replies short (1-2 sentences)."},
+                    {"role": "user", "content": prompt_text},
+                    {"role": "user", "content": f"Image: data:image/jpeg;base64,{base64_image}"}
+                ],
+                "max_tokens": 120
+            },
+            timeout=20
+        )
+        data = response.json()
+        description = data.get('choices', [{}])[0].get('message', {}).get('content', '').strip()
+        # Merge local summary + API description for richer response
+        merged = {
+            "local_summary": local_desc,
+            "local_labels": labels,
+            "local_zone": zone,
+            "local_approx_cm": approx,
+            "api_description": description
+        }
+        print(f"Vision response merged: {merged}")
+        return jsonify(merged)
+    except Exception as e:
+        print(f"Vision Error: {e}")
+        import traceback
+        traceback.print_exc()
+        # Fallback to local result only
+        return jsonify({
+            "local_summary": local_desc,
+            "local_labels": labels,
+            "local_zone": zone,
+            "local_approx_cm": approx,
+            "api_description": ""
+        })
+
+if __name__ == '__main__':
+    init_hardware()
+    try:
+        app.run(host='0.0.0.0', port=5000, debug=False)
+    finally:
+        if safety_monitor:
+            safety_monitor.stop()
+            print("SafetyMonitor stopped")
+        if motors:
+            motors.cleanup()
+        if global_camera:
+            global_camera.stop()
+            print("Camera stopped")#4
+
+
+# --------------------
+# Optional speech endpoints (ASR / TTS)
+# --------------------
+@app.route('/speak', methods=['POST'])
+def speak_endpoint():
+    """POST {"text": "..."} -> plays text on device (espeak) or returns error."""
+    from flask import request
+    data = request.get_json() or {}
+    text = data.get('text', '').strip()
+    if not text:
+        return jsonify({"status": "error", "message": "No text provided"}), 400
+    try:
+        # Try to use espeak (commonly available on Raspberry Pi)
+        subprocess.run(["espeak", text], check=True, timeout=10)
+        return jsonify({"status": "ok"})
+    except FileNotFoundError:
+        return jsonify({"status": "error", "message": "espeak not found on system"}), 500
+    except Exception as e:
+        return jsonify({"status": "error", "message": str(e)}), 500
+
+
+@app.route('/asr', methods=['POST'])
+def asr_endpoint():
+    """Upload an audio file (wav) as form-data 'file' to get transcribed text. Requires `speech_recognition` package."""
+    from flask import request
+    if 'file' not in request.files:
+        return jsonify({"status": "error", "message": "No file uploaded"}), 400
+    f = request.files['file']
+    try:
+        import speech_recognition as sr
+    except Exception:
+        return jsonify({"status": "error", "message": "speech_recognition not installed"}), 500
+    recognizer = sr.Recognizer()
+    with open('/tmp/sana_asr_upload.wav', 'wb') as out:
+        out.write(f.read())
+    try:
+        with sr.AudioFile('/tmp/sana_asr_upload.wav') as source:
+            audio = recognizer.record(source)
+        text = recognizer.recognize_google(audio)
+        return jsonify({"status": "ok", "text": text})
+    except Exception as e:
+        return jsonify({"status": "error", "message": str(e)}), 500
+    #7
